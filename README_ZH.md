@@ -95,9 +95,9 @@ GM 可以在世界设置里调整各项操作的最低角色要求（GM 始终�
 |---|---|
 | 屏幕绘制 | Player |
 | 地图绘制（含激光笔） | Player |
-| 永久标注 | Trusted Player |
+| 永久标注 | Player |
 | 擦除 / 清除他人标记 | Assistant GM |
-| 湿介质颜料 | Trusted Player |
+| 湿介质颜料 | Player |
 | 管理图层 | Assistant GM |
 
 权限由每个**接收端**根据 Foundry 服务器附带的发送者 ID 重新校验，不会信任消息体里自带的作者或角色字段。

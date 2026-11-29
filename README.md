@@ -94,9 +94,9 @@ GMs set the minimum role for each action in World Settings (GMs can always do ev
 |---|---|
 | Screen drawing | Player |
 | Map drawing (incl. laser) | Player |
-| Permanent annotations | Trusted Player |
+| Permanent annotations | Player |
 | Erase / clear others' marks | Assistant GM |
-| Wet-media paint | Trusted Player |
+| Wet-media paint | Player |
 | Manage layers | Assistant GM |
 
 Permissions are re-checked on every receiving client against the sender ID attached by Foundry's server—author or role fields inside socket payloads are ignored.

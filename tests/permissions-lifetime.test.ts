@@ -16,7 +16,8 @@ describe("permissions", () => {
   it("applies the default role thresholds", () => {
     assert.ok(allowed(ROLES.PLAYER, "screen", DEFAULT_THRESHOLDS));
     assert.ok(allowed(ROLES.PLAYER, "map", DEFAULT_THRESHOLDS));
-    assert.ok(!allowed(ROLES.PLAYER, "permanent", DEFAULT_THRESHOLDS));
+    assert.ok(allowed(ROLES.PLAYER, "permanent", DEFAULT_THRESHOLDS));
+    assert.ok(allowed(ROLES.PLAYER, "media", DEFAULT_THRESHOLDS));
     assert.ok(allowed(ROLES.TRUSTED, "permanent", DEFAULT_THRESHOLDS));
     assert.ok(!allowed(ROLES.TRUSTED, "manage", DEFAULT_THRESHOLDS));
     assert.ok(allowed(ROLES.ASSISTANT, "manage", DEFAULT_THRESHOLDS));

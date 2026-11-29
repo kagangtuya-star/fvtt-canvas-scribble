@@ -26,9 +26,9 @@ export type PermissionThresholds = Record<Action, number>;
 export const DEFAULT_THRESHOLDS: PermissionThresholds = {
   screen: ROLES.PLAYER,
   map: ROLES.PLAYER,
-  permanent: ROLES.TRUSTED,
+  permanent: ROLES.PLAYER,
   manage: ROLES.ASSISTANT,
-  media: ROLES.TRUSTED,
+  media: ROLES.PLAYER,
   layers: ROLES.ASSISTANT,
 };
 
