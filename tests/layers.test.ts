@@ -709,6 +709,93 @@ describe("Session layer operations & forged message security", () => {
     assert.ok(allowed(ROLES.GAMEMASTER, "layers", DEFAULT_THRESHOLDS));
   });
 
+  it("keeps local reorder and visibility edits on the buffered layer path, including Scene echoes", async () => {
+    const { session, scene, cleanup } = setupSession(GM);
+    try {
+      const layer = session.createLayer({ name: "Ink", plane: "above" })!;
+      const item = makeItem({ lid: layer.id, expiresAt: null });
+      session.store.put(item, "stored");
+      assert.equal(session.writer.write(scene, item), null);
+      let refreshes = 0;
+      let compiles = 0;
+      session.onRefresh = () => refreshes++;
+      session.onLayersChange = () => compiles++;
+
+      assert.ok(session.reorderLayer(layer.id, { parent: null, plane: "above", aboveId: BASE_LAYER_ID.above }));
+      session.updateLayer(layer.id, { vis: false });
+      session.toggleLocalHidden(layer.id);
+      session.updateLayer(layer.id, { vis: true });
+      await session.writer.drain();
+      session.onSceneUpdate(scene, { flags: { [MODULE_ID]: { layers: rawLayers(scene) } } });
+
+      assert.equal(refreshes, 0, "metadata and persistence echoes must not clear displayed segments");
+      assert.equal(compiles, 5);
+      assert.ok(session.store.has(item.id), "the Scene echo must retain the stored mark");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("buffers remote layer metadata but still refreshes changed item routing", async () => {
+    const { session, wire, scene, cleanup } = setupSession(ALICE);
+    const deliver = (node: LayerNode) =>
+      wire.deliver({ v: PROTOCOL_VERSION, scene: SCENE, t: "L", layers: [node] }, GM);
+    try {
+      const layer = makeNode({ id: "BufferedLayer001" });
+      deliver(layer);
+      const item = makeItem({ lid: layer.id, author: ALICE, expiresAt: null });
+      session.store.put(item, "stored");
+      scene.flags[MODULE_ID].items[item.id] = toWire(item);
+      let refreshes = 0;
+      session.onRefresh = () => refreshes++;
+
+      deliver({ ...layer, vis: false, key: "W", rev: 1 });
+      scene.flags[MODULE_ID].layers[layer.id] = { ...layer, vis: false, key: "W", rev: 1 };
+      session.onSceneUpdate(scene, { flags: { [MODULE_ID]: { layers: rawLayers(scene) } } });
+      assert.equal(refreshes, 0);
+
+      const moved = { ...layer, plane: "below" as const, rev: 2 };
+      deliver(moved);
+      assert.equal(refreshes, 1, "a cross-plane move must re-route existing items");
+      scene.flags[MODULE_ID].layers[layer.id] = moved;
+      session.onSceneUpdate(scene, { flags: { [MODULE_ID]: { layers: rawLayers(scene) } } });
+      assert.equal(refreshes, 1, "an unchanged Scene echo needs no second routing refresh");
+
+      delete scene.flags[MODULE_ID].layers[layer.id];
+      session.onSceneUpdate(scene, { flags: { [MODULE_ID]: { layers: { [`-=${layer.id}`]: null } } } });
+      assert.equal(refreshes, 2, "removing an item's layer must restore its fallback routing");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("refreshes routing when a late layer or a mask group changes plane", async () => {
+    const { session, wire, cleanup } = setupSession(ALICE);
+    const deliver = (node: LayerNode) =>
+      wire.deliver({ v: PROTOCOL_VERSION, scene: SCENE, t: "L", layers: [node] }, GM);
+    try {
+      const layer = makeNode({ id: "LateBuffered001" });
+      session.store.put(makeItem({ lid: layer.id }), "temp");
+      let refreshes = 0;
+      session.onRefresh = () => refreshes++;
+      deliver(layer);
+      assert.equal(refreshes, 1, "item-before-layer arrival must resolve the real layer");
+
+      const group = makeNode({
+        id: "MaskGroup000001",
+        kind: "group",
+        blend: "pass",
+        mask: { on: true, fill: "reveal", link: true },
+      });
+      deliver(group);
+      session.store.put(makeItem({ lid: group.id, role: "mask" }), "temp");
+      deliver({ ...group, plane: "below", rev: 1 });
+      assert.equal(refreshes, 2, "group mask strokes must follow a cross-plane group move");
+    } finally {
+      await cleanup();
+    }
+  });
+
   it("supports layer CRUD, alpha-lock stamping, mask editing, duplicate, mergeDown and undo", async () => {
     const { session, cleanup } = setupSession(GM);
     try {

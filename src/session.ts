@@ -441,6 +441,7 @@ export class Session implements ToolHost, RenderHost {
   }
 
   #rebuildLayerTree(): void {
+    const previous = this.layers;
     const baseNames: Partial<Record<MapLayer, string>> = {
       below: t("Layer.Below.Name"),
       above: t("Layer.Above.Name"),
@@ -454,6 +455,17 @@ export class Session implements ToolHost, RenderHost {
       this.#explicitActiveLayer = false;
     }
     this.onLayersChange?.();
+    // Metadata edits use the renderer's double-buffered compiler. Only changes
+    // to an item's resolved layer/plane need the full routing refresh.
+    for (const { item } of this.store.values()) {
+      if (item.mode !== "map" || !item.lid) continue;
+      const before = previous.get(item.lid);
+      const after = this.layers.get(item.lid);
+      if (before?.plane !== after?.plane || before?.kind !== after?.kind) {
+        this.onRefresh?.();
+        break;
+      }
+    }
   }
 
   #saveLayerUI(): void {
@@ -478,7 +490,6 @@ export class Session implements ToolHost, RenderHost {
     if (hadLayerChange) this.syncStoredLayers();
     this.syncStored();
     if (hadLayerChange) {
-      this.onRefresh?.();
       this.changed();
     }
     this.media.onSceneUpdate(scene, changes);
@@ -2808,7 +2819,6 @@ export class Session implements ToolHost, RenderHost {
       cmds.push({ type: "update", before: movedItemsBefore, after: movedItemsAfter });
     }
     this.history.record(cmds.length === 1 ? cmds[0]! : { type: "compound", cmds });
-    this.onRefresh?.();
     return true;
   }
 
@@ -3190,7 +3200,6 @@ export class Session implements ToolHost, RenderHost {
         }
         if (here && changed) {
           this.#rebuildLayerTree();
-          this.onRefresh?.();
           this.changed();
         }
         return;

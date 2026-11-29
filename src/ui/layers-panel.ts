@@ -9,6 +9,7 @@ import {
 } from "../core/layers.ts";
 import type { LayerBlend, LayerNode } from "../core/layers.ts";
 import { ROLES } from "../core/permissions.ts";
+import type { Entry } from "../core/store.ts";
 import type { MapLayer } from "../core/types.ts";
 import { confirm, detectBackdropBlendSupport, escapeHTML, isWebGLRenderer } from "../foundry/compat.ts";
 import * as settings from "../foundry/settings.ts";
@@ -21,14 +22,14 @@ import { h, icon, iconButton, themeClass } from "./dom.ts";
  *
  * Displays all three Foundry planes (`top`, `above`, `below` + fixed wet-media node)
  * with groups, visibility (shared + Alt+click local hide), lock, alpha lock, clipping
- * indicators, layer & mask thumbnails (debounced 500 ms while open), inline double-click
+ * indicators, layer & mask thumbnails (batched every 500 ms while open), inline double-click
  * rename, opacity slider (live GPU preview), blend mode selector, custom pointer
  * drag-and-drop (insert above / below / into group / Alt-drop as clip), and bottom actions.
  */
 
 const THUMB_W = 48;
 const THUMB_H = 32;
-const THUMB_DEBOUNCE_MS = 500;
+const THUMB_DELAY_MS = 500;
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -61,6 +62,7 @@ export class LayersPanel {
   readonly #collapsed = new Set<string>();
   readonly #thumbCanvases = new Map<string, HTMLCanvasElement>();
   readonly #maskCanvases = new Map<string, HTMLCanvasElement>();
+  readonly #thumbContents = new WeakMap<HTMLCanvasElement, { entries: readonly Entry[]; key: string }>();
   #shown = false;
   #offSession: () => void;
   #offStore: () => void;
@@ -105,7 +107,13 @@ export class LayersPanel {
     this.#offSession = session.onChange(() => {
       if (this.#shown && !this.#renamingId) this.render();
     });
-    this.#offStore = session.store.on(() => this.#scheduleThumbs());
+    this.#offStore = session.store.on((e) => {
+      if (e.type === "reset") {
+        this.#thumbCanvases.clear();
+        this.#maskCanvases.clear();
+      }
+      this.#scheduleThumbs();
+    });
   }
 
   get shown(): boolean {
@@ -186,8 +194,14 @@ export class LayersPanel {
     const activeNode = isMediaLayerId(activeId) ? tree.media : tree.get(activeId);
 
     this.#body.replaceChildren();
-    this.#thumbCanvases.clear();
-    this.#maskCanvases.clear();
+    // Keep canvas pixels across metadata edits and collapsed groups. Changing
+    // width/height or replacing these canvases would blank them until the timer.
+    for (const id of this.#thumbCanvases.keys()) {
+      if (tree.get(id)?.kind !== "layer") this.#thumbCanvases.delete(id);
+    }
+    for (const id of this.#maskCanvases.keys()) {
+      if (!tree.get(id)?.mask) this.#maskCanvases.delete(id);
+    }
 
     // 1. Property bar for selected node
     if (activeNode) this.#body.append(this.#buildPropertyBar(activeNode, canEdit));
@@ -451,16 +465,13 @@ export class LayersPanel {
     if (isGroup) {
       row.append(h("span", { class: "cs-layer-group-icon" }, icon("fa-solid fa-folder")));
     } else {
-      const canvas = h("canvas", {
-        class: `cs-layer-thumb ${s.editingMaskLid === node.id ? "" : isSelected ? "active-target" : ""}`,
-        width: THUMB_W,
-        height: THUMB_H,
-      }) as HTMLCanvasElement;
-      canvas.addEventListener("click", (e) => {
+      const canvas = this.#thumbCanvases.get(node.id) ?? h("canvas", { width: THUMB_W, height: THUMB_H });
+      canvas.className = `cs-layer-thumb ${s.editingMaskLid === node.id ? "" : isSelected ? "active-target" : ""}`;
+      canvas.onclick = (e) => {
         e.stopPropagation();
         s.setEditingMask(null);
         s.setActiveLayer(node.id);
-      });
+      };
       this.#thumbCanvases.set(node.id, canvas);
       row.append(canvas);
     }
@@ -501,13 +512,11 @@ export class LayersPanel {
         });
         mWrap.append(linkBtn);
       }
-      const mCanvas = h("canvas", {
-        class: `cs-layer-thumb cs-mask-thumb ${s.editingMaskLid === node.id ? "active-target" : ""} ${!node.mask.on ? "mask-off" : ""}`,
-        width: THUMB_W,
-        height: THUMB_H,
-        "data-tooltip": t("Layers.MaskThumbHint"),
-      }) as HTMLCanvasElement;
-      mCanvas.addEventListener("click", (e) => {
+      const mCanvas =
+        this.#maskCanvases.get(node.id) ??
+        h("canvas", { width: THUMB_W, height: THUMB_H, "data-tooltip": t("Layers.MaskThumbHint") });
+      mCanvas.className = `cs-layer-thumb cs-mask-thumb ${s.editingMaskLid === node.id ? "active-target" : ""} ${!node.mask.on ? "mask-off" : ""}`;
+      mCanvas.onclick = (e) => {
         e.stopPropagation();
         if (!canEdit) return;
         if (e.altKey && node.mask) {
@@ -515,7 +524,7 @@ export class LayersPanel {
         } else {
           s.setEditingMask(s.editingMaskLid === node.id ? null : node.id);
         }
-      });
+      };
       this.#maskCanvases.set(node.id, mCanvas);
       mWrap.append(mCanvas);
       row.append(mWrap);
@@ -864,7 +873,7 @@ export class LayersPanel {
   }
 
   /* -------------------------------------------- */
-  /*  Debounced low-res thumbnails (48×32)        */
+  /*  Batched low-res thumbnails (48×32)          */
   /* -------------------------------------------- */
 
   #clearThumbTimer(): void {
@@ -875,12 +884,23 @@ export class LayersPanel {
   }
 
   #scheduleThumbs(): void {
-    if (!this.#shown) return;
-    this.#clearThumbTimer();
+    if (!this.#shown || this.#thumbTimer !== null) return;
     this.#thumbTimer = setTimeout(() => {
       this.#thumbTimer = null;
       if (this.#shown) this.#renderThumbs();
-    }, THUMB_DEBOUNCE_MS);
+    }, THUMB_DELAY_MS);
+  }
+
+  #thumbChanged(canvas: HTMLCanvasElement, entries: readonly Entry[], key: string): boolean {
+    const previous = this.#thumbContents.get(canvas);
+    if (
+      previous?.key === key &&
+      previous.entries.length === entries.length &&
+      entries.every((entry, i) => entry === previous.entries[i])
+    )
+      return false;
+    this.#thumbContents.set(canvas, { entries, key });
+    return true;
   }
 
   #renderThumbs(): void {
@@ -894,8 +914,8 @@ export class LayersPanel {
     const view = { scale, ox, oy };
 
     // Group items by layer id once.
-    const byLayer = new Map<string, typeof s.store extends { ordered(): infer R } ? R : never>();
-    const masksByLayer = new Map<string, typeof s.store extends { ordered(): infer R } ? R : never>();
+    const byLayer = new Map<string, Entry[]>();
+    const masksByLayer = new Map<string, Entry[]>();
     for (const e of s.store.ordered()) {
       if (e.item.mode !== "map" || e.item.kind === "laser") continue;
       if (e.item.role === "mask" && e.item.lid) {
@@ -912,11 +932,10 @@ export class LayersPanel {
 
     for (const [lid, canvas] of this.#thumbCanvases) {
       const ctx = canvas.getContext("2d");
-      if (!ctx) continue;
+      const list = byLayer.get(lid) ?? [];
+      if (!ctx || !this.#thumbChanged(canvas, list, `${refW}:${refH}`)) continue;
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, THUMB_W, THUMB_H);
-      const list = byLayer.get(lid);
-      if (!list?.length) continue;
       for (const e of list) {
         ctx.save();
         ctx.globalAlpha = e.item.opacity;
@@ -929,11 +948,11 @@ export class LayersPanel {
       const ctx = canvas.getContext("2d");
       const node = s.layers.get(lid);
       if (!ctx || !node?.mask) continue;
+      const list = masksByLayer.get(lid) ?? [];
+      if (!this.#thumbChanged(canvas, list, `${refW}:${refH}:${node.mask.fill}`)) continue;
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.fillStyle = node.mask.fill === "reveal" ? "#ffffff" : "#111111";
       ctx.fillRect(0, 0, THUMB_W, THUMB_H);
-      const list = masksByLayer.get(lid);
-      if (!list?.length) continue;
       for (const e of list) {
         ctx.save();
         ctx.globalAlpha = e.item.opacity;
