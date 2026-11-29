@@ -1,27 +1,35 @@
-import { effectiveBlend } from "../brush/paint.ts";
 import type { Bounds } from "../core/geometry.ts";
+import { BASE_LAYER_ID, sanitizeTree } from "../core/layers.ts";
+import type { LayerBlend, LayerTree } from "../core/layers.ts";
+import { lifeAlpha } from "../core/lifetime.ts";
 import type { MapSpace, ScreenSpace, Viewport } from "../core/space.ts";
 import { compareEntries } from "../core/store.ts";
 import type { Entry, ItemStore, StoreEvent } from "../core/store.ts";
 import type { MapLayer, ScribbleItem } from "../core/types.ts";
+import { compilePlane, segmentSignature } from "./compose.ts";
+import type { SegmentSpec } from "./compose.ts";
 import { drawLasers } from "./laser.ts";
 import { MediaLayer } from "./media-layer.ts";
+import { buildSegment, PassSegment } from "./segments.ts";
+import type { RenderSegment, SegmentContext } from "./segments.ts";
 import { SpriteSet } from "./sprites.ts";
 import { stats } from "./stats.ts";
-import { TileCache, tierFor } from "./tiles.ts";
+import { TextureBudget, tierFor } from "./tiles.ts";
+import type { TileFrame } from "./tiles.ts";
 
 /**
  * Display of every item of the viewed scene.
  *
- *   map "below"  → container in the primary group, under tokens (fog applies)
- *   map "above"  → container in the primary group, over tokens and tiles (fog applies)
- *   map "top"    → container in the interface group (drawn over fog)
- *   screen       → containers in the overlay group, one per anchor (not bound to the stage)
+ *   map "below"  → PlaneView in the primary group, under tokens (fog applies), holds wet media at bottom
+ *   map "above"  → PlaneView in the primary group, over tokens and tiles (fog applies)
+ *   map "top"    → PlaneView in the interface group (drawn over fog)
+ *   screen       → ScreenRoot containers in the overlay group, one per anchor (not bound to the stage)
  *
- * Each container ("root") works in its own space units; the root transform
- * maps them onto the canvas or the viewport. A map root holds a tile cache
- * for stored items, a sprite set for everything else and one Graphics for
- * laser trails.
+ * Each map plane compiles its LayerTree into bottom-to-top RenderSegments:
+ *   - Unmodified default planes compile to a single PassSegment mounted directly on the
+ *     plane container (exact zero-change equivalence with the legacy Root).
+ *   - Multi-layer planes use FlatSegment / BlendSegment / HotSegment with double-buffered
+ *     segment swaps (no flicker), 1.5 s hot-layer cooldown hysteresis, and one shared TextureBudget.
  */
 
 export interface RenderHost {
@@ -35,9 +43,19 @@ export interface RenderHost {
   resolution(): number;
   /** Item filter: viewed level, hidden authors… */
   shows(item: ScribbleItem): boolean;
-  /** Effective map layer (world policy may push players' marks under the fog). */
+  /** Effective map plane (world policy may push players' marks under the fog). */
   layerOf(item: ScribbleItem): MapLayer;
   mediaView?(bounds: Bounds): void;
+  /** Layer system hooks (optional for legacy/test hosts: defaults to 3 virtual base layers). */
+  layerTree?(): LayerTree;
+  localHiddenLayers?(): ReadonlySet<string>;
+  isGMViewer?(): boolean;
+  activeDrawLayerId?(): string;
+  editingMaskLayerId?(): string | null;
+  previewLayerState?(): { id: string; op?: number; blend?: LayerBlend } | null;
+  mediaOpacity?(): number;
+  mediaVisible?(): boolean;
+  advancedBlend?(): boolean;
 }
 
 export interface RenderTargets {
@@ -58,110 +76,58 @@ const FRAME_BUDGET_MS = 6;
 const SWEEP_INTERVAL_MS = 200;
 /** Screen rasters are refreshed after a resize beyond this relative density change. */
 const SCREEN_RESCALE_TOLERANCE = 0.12;
+/** Cooldown (ms) before a hot layer merges back into a FlatSegment after its last transient ends. */
+const HOT_COOLDOWN_MS = 1500;
 
 type PrimarySortable = PIXI.Container & { elevation?: number; sortLayer?: number; sort?: number };
 
-class Root {
+const DEFAULT_TREE = sanitizeTree([]);
+const EMPTY_HIDDEN: ReadonlySet<string> = new Set();
+
+interface RoutedEntry {
+  entry: Entry;
+  lid: string;
+  transient: boolean;
+}
+
+/* -------------------------------------------- */
+/*  ScreenRoot (viewport-anchored sprites)      */
+/* -------------------------------------------- */
+
+class ScreenRoot {
   readonly container: PIXI.Container;
-  readonly tiles: TileCache | null;
   readonly sprites = new SpriteSet();
   readonly lasers = new Map<string, Entry>();
-  readonly #stored = new Map<string, Entry>();
-  #firstBlend: Entry | undefined;
   #laserGraphics: PIXI.Graphics | null = null;
 
-  constructor(name: string, withTiles: boolean) {
+  constructor(name: string) {
     this.container = new PIXI.Container();
     this.container.name = `canvas-scribble:${name}`;
     this.container.eventMode = "none";
     this.container.interactiveChildren = false;
-    this.tiles = withTiles ? new TileCache() : null;
-    if (this.tiles) this.container.addChild(this.tiles.container);
     this.container.addChild(this.sprites.container);
   }
 
   get empty(): boolean {
-    return !this.sprites.size && !this.lasers.size && !this.#stored.size;
+    return !this.sprites.size && !this.lasers.size;
   }
 
-  get storedCount(): number {
-    return this.#stored.size;
-  }
-
-  /** `transient`: being transformed right now — keep it out of the cache tiles until it settles. */
-  put(entry: Entry, transient = false): void {
-    const id = entry.item.id;
+  put(entry: Entry): void {
     if (entry.item.kind === "laser") {
-      this.lasers.set(id, entry);
+      this.lasers.set(entry.item.id, entry);
       return;
     }
-    if (this.#routeStored(id, entry.state === "stored" && !transient ? entry : undefined)) return;
     this.sprites.put(entry);
-  }
-
-  /** Flatten only the normal strokes below the first blend, preserving painter order above it. */
-  #routeStored(id: string, entry?: Entry): boolean {
-    const tiles = this.tiles;
-    if (!tiles) return false;
-    const before = this.#stored.get(id);
-    if (!before && !entry) return false;
-    const oldFirst = this.#firstBlend;
-    const cached = (e: Entry, first?: Entry) => !first || compareEntries(e, first) < 0;
-    if (entry) this.#stored.set(id, entry);
-    else this.#stored.delete(id);
-
-    const blends = entry && effectiveBlend(entry.item) !== "normal";
-    if (oldFirst?.item.id === id && (!blends || compareEntries(oldFirst, entry!) !== 0)) {
-      this.#firstBlend = undefined;
-      for (const candidate of this.#stored.values()) {
-        if (effectiveBlend(candidate.item) !== "normal" && (!this.#firstBlend || cached(candidate, this.#firstBlend)))
-          this.#firstBlend = candidate;
-      }
-    } else if (blends && cached(entry, oldFirst)) this.#firstBlend = entry;
-
-    let discardRasters = false;
-    const first = this.#firstBlend;
-    if (first !== oldFirst) {
-      for (const other of this.#stored.values()) {
-        if (other.item.id === id) continue;
-        const was = cached(other, oldFirst);
-        if (was === cached(other, first)) continue;
-        if (was) {
-          tiles.remove(other.item.id);
-          this.sprites.put(other);
-          discardRasters = true;
-        } else {
-          tiles.add(other);
-          this.sprites.retire(other.item.id);
-        }
-      }
-    }
-    const wasCached = before && cached(before, oldFirst);
-    const isCached = entry && cached(entry, first);
-    if (isCached) {
-      if (wasCached) tiles.update(entry, before);
-      else tiles.add(entry);
-      this.sprites.retire(id);
-    } else if (wasCached) {
-      tiles.remove(id);
-      if (entry) discardRasters = true;
-    }
-    if (discardRasters) tiles.discardRasters();
-    return !!isCached;
   }
 
   remove(id: string): void {
     this.lasers.delete(id);
-    this.#routeStored(id);
     this.sprites.remove(id);
   }
 
   clear(): void {
     this.lasers.clear();
-    this.#stored.clear();
-    this.#firstBlend = undefined;
     this.sprites.clear();
-    this.tiles?.clear();
     this.#laserGraphics?.clear();
   }
 
@@ -187,21 +153,466 @@ class Root {
 
   destroy(): void {
     this.sprites.destroy();
-    this.tiles?.destroy();
     if (!this.container.destroyed) this.container.destroy({ children: true });
   }
 }
 
+/* -------------------------------------------- */
+/*  PlaneView (compiled segment pipeline)       */
+/* -------------------------------------------- */
+
+class PlaneView {
+  readonly plane: MapLayer;
+  readonly container: PIXI.Container;
+  readonly #budget: TextureBudget;
+  readonly #host: RenderHost;
+  readonly #media: MediaLayer | null;
+
+  /** All routed entries on this plane, keyed by item id. */
+  readonly #entries = new Map<string, RoutedEntry>();
+  /** Sorted stored (non-mask, non-transient) entries per layer id. */
+  readonly #storedByLayer = new Map<string, Entry[]>();
+  /** Full drawing order for programs that must include transient marks. */
+  readonly #programByLayer = new Map<string, Entry[]>();
+  /** Sorted mask entries per layer id, including live mask strokes. */
+  readonly #masksByLayer = new Map<string, Entry[]>();
+  readonly #expiring = new Map<string, RoutedEntry>();
+  #lastFrameTime: number | undefined;
+  /** Active laser trails on this plane. */
+  readonly lasers = new Map<string, Entry>();
+  #laserGraphics: PIXI.Graphics | null = null;
+
+  /** Currently displayed segments. */
+  #segments: RenderSegment[] = [];
+  /** Double-buffered replacement segments warming up until visible tiles are ready. */
+  #nextSegments: RenderSegment[] | null = null;
+  #nextSignature = "";
+  #signature = "";
+  #directPass: PassSegment | null = null;
+  #dirtyCompile = false;
+  /** Hot-layer hysteresis timestamps (lid → performance.now() when last transient/preview ended). */
+  readonly #hotUntil = new Map<string, number>();
+
+  constructor(plane: MapLayer, host: RenderHost, budget: TextureBudget, media: MediaLayer | null = null) {
+    this.plane = plane;
+    this.#host = host;
+    this.#budget = budget;
+    this.#media = media;
+    this.container = new PIXI.Container();
+    this.container.name = `canvas-scribble:${plane}`;
+    this.container.eventMode = "none";
+    this.container.interactiveChildren = false;
+    if (media) this.container.addChild(media.container);
+    // Start in the exact default PassSegment layout so single-layer scenes never allocate extra containers.
+    const baseSpec: Extract<SegmentSpec, { kind: "pass" }> = {
+      kind: "pass",
+      id: `pass:${BASE_LAYER_ID[plane]}`,
+      lid: BASE_LAYER_ID[plane],
+      alpha: 1,
+      blend: "normal",
+      lids: [BASE_LAYER_ID[plane]],
+      maskLids: [],
+    };
+    const pass = new PassSegment(baseSpec, budget);
+    this.#directPass = pass;
+    this.#segments = [pass];
+    this.#signature = segmentSignature([baseSpec]);
+    this.container.addChild(pass.tiles.container);
+    this.container.addChild(pass.sprites.container);
+  }
+
+  get storedCount(): number {
+    let n = 0;
+    for (const seg of this.#segments) n += seg.storedCount;
+    return n;
+  }
+
+  get spriteCount(): number {
+    let n = 0;
+    for (const seg of this.#segments) n += seg.spriteCount;
+    return n;
+  }
+
+  get tileCount(): number {
+    let n = 0;
+    for (const seg of this.#segments) n += seg.tiles?.textureCount ?? 0;
+    return n;
+  }
+
+  get segmentCount(): number {
+    return this.#segments.length;
+  }
+
+  #tree(): LayerTree {
+    return this.#host.layerTree?.() ?? DEFAULT_TREE;
+  }
+
+  #resolveLid(item: ScribbleItem): string {
+    const tree = this.#tree();
+    if (item.lid) {
+      const node = tree.get(item.lid);
+      if (node && node.plane === this.plane && (item.role === "mask" || node.kind === "layer")) return node.id;
+    }
+    return BASE_LAYER_ID[this.plane];
+  }
+
+  #getItems = (lid: string): readonly Entry[] => this.#storedByLayer.get(lid) ?? [];
+  #getProgramItems = (lid: string): readonly Entry[] => this.#programByLayer.get(lid) ?? [];
+  #getMasks = (lid: string): readonly Entry[] => this.#masksByLayer.get(lid) ?? [];
+
+  #rebuildLayerList(lid: string, isMask: boolean): void {
+    const list: Entry[] = [];
+    const stored: Entry[] = [];
+    for (const rec of this.#entries.values()) {
+      if (rec.lid !== lid) continue;
+      const entryIsMask = rec.entry.item.role === "mask";
+      if (entryIsMask !== isMask) continue;
+      list.push(rec.entry);
+      if (!isMask && rec.entry.state === "stored" && !rec.transient) stored.push(rec.entry);
+    }
+    const setList = (target: Map<string, Entry[]>, entries: Entry[]) => {
+      if (entries.length) target.set(lid, entries.sort(compareEntries));
+      else target.delete(lid);
+    };
+    setList(isMask ? this.#masksByLayer : this.#programByLayer, list);
+    if (!isMask) setList(this.#storedByLayer, stored);
+  }
+
+  *#allSegments(): Generator<RenderSegment> {
+    yield* this.#segments;
+    if (this.#nextSegments) yield* this.#nextSegments;
+  }
+
+  #inSegment(seg: RenderSegment, rec: RoutedEntry): boolean {
+    return (rec.entry.item.role === "mask" ? seg.spec.maskLids : seg.spec.lids).includes(rec.lid);
+  }
+
+  #inProgram(seg: RenderSegment, rec: RoutedEntry): boolean {
+    if (!this.#inSegment(seg, rec) || seg.spec.kind === "pass") return false;
+    return seg.spec.kind !== "hot" || seg.spec.compositeTransient || (rec.entry.state === "stored" && !rec.transient);
+  }
+
+  put(entry: Entry, transient = false): void {
+    const id = entry.item.id;
+    if (entry.item.kind === "laser") {
+      this.lasers.set(id, entry);
+      return;
+    }
+    const prev = this.#entries.get(id);
+    const lid = this.#resolveLid(entry.item);
+    const isMask = entry.item.role === "mask";
+    const rec = { entry, lid, transient };
+    this.#entries.set(id, rec);
+    if (entry.state !== "live" && entry.item.expiresAt !== null) this.#expiring.set(id, rec);
+    else this.#expiring.delete(id);
+
+    const changedLayer = prev && (prev.lid !== lid || prev.entry.item.role !== entry.item.role);
+    if (changedLayer) {
+      this.#rebuildLayerList(prev.lid, prev.entry.item.role === "mask");
+    }
+    this.#rebuildLayerList(lid, isMask);
+
+    if (entry.state !== "stored" || transient) {
+      this.#hotUntil.set(lid, performance.now() + HOT_COOLDOWN_MS);
+    }
+
+    // Fast path: direct default PassSegment with no custom layers.
+    if (
+      this.#directPass &&
+      !this.#nextSegments &&
+      !entry.item.style.atop &&
+      !isMask &&
+      !changedLayer &&
+      lid === this.#directPass.spec.lid &&
+      this.#tree().isDefaultPlane(this.plane)
+    ) {
+      this.#directPass.put(entry, transient);
+      return;
+    }
+
+    this.#dirtyCompile = true;
+    for (const seg of this.#allSegments()) {
+      if (prev) {
+        if (changedLayer && this.#inSegment(seg, prev)) seg.remove(id);
+        if (this.#inProgram(seg, prev)) seg.invalidateItem(prev.entry.bounds);
+      }
+      if (!this.#inSegment(seg, rec)) continue;
+      if (!isMask) seg.put(entry, transient);
+      if (this.#inProgram(seg, rec)) {
+        const append = !prev && !isMask && entry.state === "stored" && !transient ? entry : undefined;
+        seg.invalidateItem(entry.bounds, append, lid);
+      }
+    }
+  }
+
+  remove(id: string): void {
+    this.lasers.delete(id);
+    const prev = this.#entries.get(id);
+    if (!prev) return;
+    this.#entries.delete(id);
+    this.#expiring.delete(id);
+    const isMask = prev.entry.item.role === "mask";
+    this.#rebuildLayerList(prev.lid, isMask);
+
+    for (const seg of this.#allSegments()) {
+      seg.remove(id);
+      if (this.#inProgram(seg, prev)) seg.invalidateItem(prev.entry.bounds);
+    }
+    if (!this.#directPass || this.#nextSegments || isMask) this.#dirtyCompile = true;
+  }
+
+  markCompileDirty(): void {
+    this.#dirtyCompile = true;
+  }
+
+  /** Recompile the style on the next frame; matching programs reuse their tiles. */
+  applyPreview(preview: { id: string; op?: number; blend?: LayerBlend } | null): void {
+    if (!preview) {
+      this.#dirtyCompile = true;
+      return;
+    }
+    const tree = this.#tree();
+    const node = tree.get(preview.id);
+    if (!node || node.plane !== this.plane) return;
+    this.#hotUntil.set(node.id, performance.now() + HOT_COOLDOWN_MS);
+    this.#dirtyCompile = true;
+  }
+
+  clear(): void {
+    this.lasers.clear();
+    this.#entries.clear();
+    this.#storedByLayer.clear();
+    this.#programByLayer.clear();
+    this.#masksByLayer.clear();
+    this.#expiring.clear();
+    this.#lastFrameTime = undefined;
+    this.#hotUntil.clear();
+    this.#laserGraphics?.clear();
+    this.#destroyNext();
+    if (this.#directPass) {
+      this.#directPass.clear();
+    } else {
+      for (const seg of this.#segments) seg.destroy();
+      this.#segments = [];
+      this.#signature = "";
+      this.#dirtyCompile = true;
+    }
+  }
+
+  #recompile(nowMs: number): void {
+    this.#dirtyCompile = false;
+    const tree = this.#tree();
+    const hasTransient = new Set<string>();
+    const transformedLayers = new Set<string>();
+    const hotLayers = new Set<string>();
+    for (const rec of this.#entries.values()) {
+      if (rec.transient) transformedLayers.add(rec.lid);
+      if (rec.entry.state !== "stored" || rec.transient) {
+        hasTransient.add(rec.lid);
+        this.#hotUntil.set(rec.lid, nowMs + HOT_COOLDOWN_MS);
+      }
+    }
+    for (const [lid, until] of this.#hotUntil) {
+      if (until > nowMs) hotLayers.add(lid);
+      else this.#hotUntil.delete(lid);
+    }
+    const preview = this.#host.previewLayerState?.() ?? null;
+    const specs = compilePlane(tree, this.plane, {
+      itemsByLayer: this.#programByLayer,
+      masksByLayer: this.#masksByLayer,
+      hasTransient,
+      transformedLayers,
+      hotLayers,
+      localHidden: this.#host.localHiddenLayers?.() ?? EMPTY_HIDDEN,
+      isGM: this.#host.isGMViewer?.() ?? true,
+      preview,
+    });
+    const sig = segmentSignature(specs);
+    if (sig === this.#signature) {
+      this.#destroyNext();
+      this.#applyStyles(this.#segments, specs);
+      return;
+    }
+    if (this.#nextSegments && sig === this.#nextSignature) {
+      this.#applyStyles(this.#nextSegments, specs);
+      return;
+    }
+
+    // Check if compiling back to the default single PassSegment.
+    const isSingleDefaultPass =
+      specs.length === 1 &&
+      specs[0]!.kind === "pass" &&
+      specs[0]!.lid === BASE_LAYER_ID[this.plane] &&
+      tree.isDefaultPlane(this.plane);
+
+    this.#destroyNext();
+    const ctx: SegmentContext = {
+      budget: this.#budget,
+      getItems: this.#getItems,
+      getProgramItems: this.#getProgramItems,
+      getMasks: this.#getMasks,
+      advancedBlend: () => this.#host.advancedBlend?.() ?? false,
+    };
+    const next = specs.map((spec) => buildSegment(spec, ctx));
+    // Populate sprites/stored items in the new segments.
+    for (const rec of this.#entries.values()) {
+      for (const seg of next) {
+        if (rec.entry.item.role !== "mask" && this.#inSegment(seg, rec)) {
+          seg.put(rec.entry, rec.transient);
+        }
+      }
+    }
+
+    if (!this.#segments.length || isSingleDefaultPass) {
+      this.#signature = sig;
+      this.#swapIn(next, isSingleDefaultPass);
+    } else {
+      // Double-buffer: warm up new segments off-visible until visible tiles are built.
+      for (const seg of next) seg.container.visible = false;
+      this.#nextSegments = next;
+      this.#nextSignature = sig;
+    }
+  }
+
+  #applyStyles(segments: RenderSegment[], specs: readonly SegmentSpec[]): void {
+    for (let i = 0; i < specs.length; i++) {
+      const spec = specs[i]!;
+      if (spec.kind !== "flat") segments[i]?.applyStyle(spec.alpha, spec.blend);
+    }
+  }
+
+  #swapIn(next: RenderSegment[], directPass: boolean): void {
+    // Detach old segment containers (keep media at index 0 and laser graphics if present).
+    if (this.#directPass) {
+      this.container.removeChild(this.#directPass.tiles.container);
+      this.container.removeChild(this.#directPass.sprites.container);
+      this.#directPass.destroy();
+      this.#directPass = null;
+    } else {
+      for (const seg of this.#segments) {
+        this.container.removeChild(seg.container);
+        seg.destroy();
+      }
+    }
+    this.#segments = next;
+    if (directPass && next.length === 1 && next[0] instanceof PassSegment) {
+      const pass = next[0]!;
+      this.#directPass = pass;
+      this.container.addChild(pass.tiles.container);
+      this.container.addChild(pass.sprites.container);
+    } else {
+      this.#directPass = null;
+      for (const seg of next) {
+        seg.container.visible = true;
+        this.container.addChild(seg.container);
+      }
+    }
+    if (this.#laserGraphics) {
+      this.container.removeChild(this.#laserGraphics);
+      this.container.addChild(this.#laserGraphics);
+    }
+  }
+
+  #destroyNext(): void {
+    if (!this.#nextSegments) return;
+    for (const seg of this.#nextSegments) seg.destroy();
+    this.#nextSegments = null;
+    this.#nextSignature = "";
+  }
+
+  frame(f: TileFrame, now: number): void {
+    const last = this.#lastFrameTime;
+    this.#lastFrameTime = now;
+    if (last !== undefined && last !== now) {
+      for (const rec of this.#expiring.values()) {
+        if (lifeAlpha(rec.entry.item, last) === lifeAlpha(rec.entry.item, now)) continue;
+        for (const seg of this.#allSegments()) if (this.#inProgram(seg, rec)) seg.invalidateItem(rec.entry.bounds);
+      }
+    }
+    const perfNow = performance.now();
+    // Check if any hot cooldown expired.
+    for (const until of this.#hotUntil.values()) {
+      if (until <= perfNow) {
+        this.#dirtyCompile = true;
+        break;
+      }
+    }
+    if (this.#dirtyCompile) this.#recompile(perfNow);
+
+    // Advance double-buffered next segments first; swap once all visible tiles are ready.
+    if (this.#nextSegments) {
+      let allReady = true;
+      for (const seg of this.#nextSegments) {
+        seg.frame(f, now);
+        if (!seg.isReadyForView(f.view, f.tier)) allReady = false;
+      }
+      if (allReady) {
+        const ready = this.#nextSegments;
+        this.#nextSegments = null;
+        this.#signature = this.#nextSignature;
+        this.#nextSignature = "";
+        this.#swapIn(ready, false);
+      }
+    }
+
+    for (const seg of this.#segments) seg.frame(f, now);
+    this.#drawLasers(now);
+  }
+
+  #drawLasers(now: number): void {
+    if (!this.lasers.size) {
+      if (this.#laserGraphics) this.#laserGraphics.visible = false;
+      return;
+    }
+    if (!this.#laserGraphics) {
+      this.#laserGraphics = new PIXI.Graphics();
+      this.#laserGraphics.eventMode = "none";
+      this.container.addChild(this.#laserGraphics);
+    }
+    const live = new Set<string>();
+    const items: ScribbleItem[] = [];
+    for (const e of this.lasers.values()) {
+      items.push(e.item);
+      if (e.state === "live") live.add(e.item.id);
+    }
+    this.#laserGraphics.visible = true;
+    drawLasers(this.#laserGraphics, items, now, live);
+  }
+
+  destroy(): void {
+    this.#destroyNext();
+    if (this.#directPass) {
+      this.#directPass.destroy();
+      this.#directPass = null;
+    } else {
+      for (const seg of this.#segments) seg.destroy();
+    }
+    this.#segments = [];
+    this.#entries.clear();
+    this.#storedByLayer.clear();
+    this.#masksByLayer.clear();
+    if (this.#media && this.#media.container.parent === this.container) {
+      this.container.removeChild(this.#media.container);
+    }
+    if (!this.container.destroyed) this.container.destroy({ children: true });
+  }
+}
+
+/* -------------------------------------------- */
+/*  SceneRenderer                               */
+/* -------------------------------------------- */
+
 export class SceneRenderer {
   readonly #host: RenderHost;
   readonly #targets: RenderTargets;
-  readonly #map: Record<MapLayer, Root>;
+  readonly budget = new TextureBudget();
+  readonly #map: Record<MapLayer, PlaneView>;
   readonly #screenRoot: PIXI.Container;
-  readonly #screen = new Map<string, Root>();
-  /** Wet-media paint (fed by the session's media controller). */
+  readonly #screen = new Map<string, ScreenRoot>();
+  /** Wet-media paint (fed by the session's media controller, mounted at bottom of `below` plane). */
   readonly media = new MediaLayer();
-  /** Root each item is displayed in (items move when their layer changes). */
-  readonly #where = new Map<string, Root>();
+  /** Plane or screen root each item is displayed in. */
+  readonly #where = new Map<string, PlaneView | ScreenRoot>();
   readonly #off: () => void;
   readonly #tick = () => this.#frame();
   #frameNo = 0;
@@ -217,14 +628,17 @@ export class SceneRenderer {
   constructor(host: RenderHost, targets: RenderTargets) {
     this.#host = host;
     this.#targets = targets;
-    this.#map = { below: new Root("below", true), above: new Root("above", true), top: new Root("top", true) };
+    this.#map = {
+      below: new PlaneView("below", host, this.budget, this.media),
+      above: new PlaneView("above", host, this.budget),
+      top: new PlaneView("top", host, this.budget),
+    };
     const below = this.#map.below.container as PrimarySortable;
     below.sortLayer = SORT_LAYER.below;
     const above = this.#map.above.container as PrimarySortable;
     // Above every token and overhead tile, still below weather (sort layer 1000 at infinite elevation).
     above.elevation = Infinity;
     above.sortLayer = SORT_LAYER.above;
-    targets.primary.addChild(this.media.container);
     targets.primary.addChild(below);
     targets.primary.addChild(above);
     targets.primary.sortDirty = true;
@@ -236,14 +650,14 @@ export class SceneRenderer {
     targets.overlay.addChild(this.#screenRoot);
     this.#off = host.store.on((e) => this.#onStore(e));
     for (const entry of host.store.values()) this.#route(entry);
+    this.syncLayers();
     targets.ticker.add(this.#tick, this, PIXI.UPDATE_PRIORITY.NORMAL);
   }
 
   /** Hide or show every scribble for this client. */
   set hidden(value: boolean) {
     this.#hidden = value;
-    for (const root of Object.values(this.#map)) root.container.visible = !value;
-    this.media.container.visible = !value;
+    for (const plane of Object.values(this.#map)) plane.container.visible = !value;
     this.#screenRoot.visible = !value;
   }
 
@@ -251,11 +665,25 @@ export class SceneRenderer {
     return this.#hidden;
   }
 
-  /** Re-route every item (the item filter changed: level, hidden authors…). */
+  /** Notify renderer that layer metadata, visibility, or hierarchy changed. */
+  syncLayers(): void {
+    this.media.opacity = this.#host.mediaOpacity?.() ?? 1;
+    this.media.container.visible = this.#host.mediaVisible?.() ?? true;
+    for (const plane of Object.values(this.#map)) plane.markCompileDirty();
+  }
+
+  /** Real-time opacity/blend slider drag preview without rebuilding tiles. */
+  setLayerPreview(preview: { id: string; op?: number; blend?: LayerBlend } | null): void {
+    for (const plane of Object.values(this.#map)) plane.applyPreview(preview);
+  }
+
+  /** Re-route every item (the item filter, level or layer plane changed). */
   refresh(): void {
-    for (const root of this.#roots()) root.clear();
+    for (const plane of Object.values(this.#map)) plane.clear();
+    for (const root of this.#screen.values()) root.clear();
     this.#where.clear();
     for (const entry of this.#host.store.values()) this.#route(entry);
+    this.syncLayers();
   }
 
   /** Exclude the locally edited item from sprites AND flattened cache tiles. */
@@ -279,18 +707,13 @@ export class SceneRenderer {
     }
   }
 
-  *#roots(): Generator<Root> {
-    yield* Object.values(this.#map);
-    yield* this.#screen.values();
-  }
-
-  #rootFor(item: ScribbleItem): Root {
+  #targetFor(item: ScribbleItem): PlaneView | ScreenRoot {
     if (item.mode === "map") return this.#map[this.#host.layerOf(item)] ?? this.#map.top;
     const anchor = item.anchor ?? [0, 0];
     const key = `${anchor[0]},${anchor[1]}`;
     let root = this.#screen.get(key);
     if (!root) {
-      root = new Root(`screen ${key}`, false);
+      root = new ScreenRoot(`screen ${key}`);
       this.#screen.set(key, root);
       this.#screenRoot.addChild(root.container);
     }
@@ -301,8 +724,6 @@ export class SceneRenderer {
     if (this.#destroyed) return;
     switch (e.type) {
       case "add":
-        this.#route(e.entry);
-        break;
       case "update":
         this.#route(e.entry);
         break;
@@ -310,7 +731,8 @@ export class SceneRenderer {
         this.#unroute(e.entry.item.id);
         break;
       case "reset":
-        for (const root of this.#roots()) root.clear();
+        for (const plane of Object.values(this.#map)) plane.clear();
+        for (const root of this.#screen.values()) root.clear();
         this.#where.clear();
         break;
     }
@@ -322,17 +744,18 @@ export class SceneRenderer {
       this.#unroute(id);
       return;
     }
-    const root = this.#rootFor(entry.item);
+    const target = this.#targetFor(entry.item);
     const before = this.#where.get(id);
-    if (before && before !== root) before.remove(id);
-    root.put(entry, this.#transient.has(id));
-    this.#where.set(id, root);
+    if (before && before !== target) before.remove(id);
+    if (target instanceof PlaneView) target.put(entry, this.#transient.has(id));
+    else target.put(entry);
+    this.#where.set(id, target);
   }
 
   #unroute(id: string): void {
-    const root = this.#where.get(id);
-    if (!root) return;
-    root.remove(id);
+    const target = this.#where.get(id);
+    if (!target) return;
+    target.remove(id);
     this.#where.delete(id);
   }
 
@@ -356,28 +779,23 @@ export class SceneRenderer {
     const vp = host.viewport();
     let tier = 0;
 
-    // Map roots.
+    // Map planes.
     const map = host.map();
-    for (const root of Object.values(this.#map)) root.container.visible = !!map;
-    this.media.container.visible = !!map;
+    for (const plane of Object.values(this.#map)) plane.container.visible = !!map;
+    this.media.container.visible = !!map && (host.mediaVisible?.() ?? true);
+    this.media.opacity = host.mediaOpacity?.() ?? 1;
     if (map) {
       const f = map.frame;
-      for (const root of Object.values(this.#map)) {
-        root.container.position.set(f.sceneX, f.sceneY);
-        root.container.scale.set(map.sx, map.sy);
+      for (const plane of Object.values(this.#map)) {
+        plane.container.position.set(f.sceneX, f.sceneY);
+        plane.container.scale.set(map.sx, map.sy);
       }
-      this.media.container.position.set(f.sceneX, f.sceneY);
-      this.media.container.scale.set(map.sx, map.sy);
       this.#syncGround();
       tier = tierFor(map.cssPerUnit() * res * Math.max(1, map.sy / map.sx));
       const view: Bounds = map.visibleBounds(vp, 96);
       host.mediaView?.(view);
-      for (const root of Object.values(this.#map)) {
-        root.tiles?.frame({ view, tier, frame, deadline });
-        root.sprites.frame({ now, scale: tier, tolerance: 0, view, deadline });
-        root.sprites.dropRetired();
-        root.drawLasers(now);
-      }
+      const tf: TileFrame = { view, tier, frame, deadline };
+      for (const plane of Object.values(this.#map)) plane.frame(tf, now);
     }
 
     // Screen roots (positions follow the viewport every frame).
@@ -408,7 +826,6 @@ export class SceneRenderer {
     if (ground === this.#groundElevation) return;
     this.#groundElevation = ground;
     (this.#map.below.container as PrimarySortable).elevation = Number.isFinite(ground) ? ground : 0;
-    this.media.elevation = Number.isFinite(ground) ? ground : 0;
     this.#targets.primary.sortDirty = true;
   }
 
@@ -418,13 +835,27 @@ export class SceneRenderer {
     let stored = 0;
     let sprites = 0;
     let lasers = 0;
-    for (const root of this.#roots()) {
-      tiles += root.tiles?.textureCount ?? 0;
-      stored += root.storedCount;
+    let segments = 0;
+    for (const plane of Object.values(this.#map)) {
+      tiles += plane.tileCount;
+      stored += plane.storedCount;
+      sprites += plane.spriteCount;
+      lasers += plane.lasers.size;
+      segments += plane.segmentCount;
+    }
+    for (const root of this.#screen.values()) {
       sprites += root.sprites.size;
       lasers += root.lasers.size;
     }
-    return { tiles, stored, sprites, lasers, screenRoots: this.#screen.size, mediaChunks: this.media.size };
+    return {
+      tiles,
+      stored,
+      sprites,
+      lasers,
+      segments,
+      screenRoots: this.#screen.size,
+      mediaChunks: this.media.size,
+    };
   }
 
   destroy(): void {
@@ -432,7 +863,8 @@ export class SceneRenderer {
     this.#destroyed = true;
     this.#off();
     this.#targets.ticker.remove(this.#tick, this);
-    for (const root of this.#roots()) root.destroy();
+    for (const plane of Object.values(this.#map)) plane.destroy();
+    for (const root of this.#screen.values()) root.destroy();
     this.media.destroy();
     this.#screen.clear();
     this.#where.clear();

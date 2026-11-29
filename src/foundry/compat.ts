@@ -1,3 +1,6 @@
+import type { LayerBlend } from "../core/layers.ts";
+import { NATIVE_GPU_BLENDS } from "../core/layers.ts";
+
 /**
  * Every version-dependent call goes through this file (see docs/COMPATIBILITY.md).
  * Supported: Foundry VTT v13 and v14.
@@ -102,6 +105,76 @@ export function pixiBlendMode(blend: "normal" | "multiply" | "screen" | "overlay
   }
   // PIXI v8 string blend modes
   return blend === "lighter" ? "add" : blend;
+}
+
+const PIXI_BLEND_KEY: Record<Exclude<LayerBlend, "pass">, string> = {
+  normal: "NORMAL",
+  multiply: "MULTIPLY",
+  screen: "SCREEN",
+  add: "ADD",
+  overlay: "OVERLAY",
+  darken: "DARKEN",
+  lighten: "LIGHTEN",
+  "color-dodge": "COLOR_DODGE",
+  "color-burn": "COLOR_BURN",
+  "hard-light": "HARD_LIGHT",
+  "soft-light": "SOFT_LIGHT",
+  difference: "DIFFERENCE",
+  exclusion: "EXCLUSION",
+  hue: "HUE",
+  saturation: "SATURATION",
+  color: "COLOR",
+  luminosity: "LUMINOSITY",
+};
+
+/**
+ * Map a LayerBlend to a PIXI Sprite/Filter blendMode.
+ * On WebGL, only normal/multiply/screen/add are native; advanced blends fall back to NORMAL
+ * unless handled by Canvas2D segments or BackdropBlendFilter.
+ * On PIXI's Canvas2D renderer, all 16 W3C modes map directly to globalCompositeOperation.
+ */
+export function pixiLayerBlendMode(blend: LayerBlend, isCanvasRenderer = false): number | string {
+  const b = blend === "pass" ? "normal" : blend;
+  const bm = (globalThis as { PIXI?: { BLEND_MODES?: Record<string, number> } }).PIXI?.BLEND_MODES;
+  if (bm) {
+    if (NATIVE_GPU_BLENDS.has(b) || isCanvasRenderer) {
+      const key = PIXI_BLEND_KEY[b];
+      if (key && bm[key] !== undefined) return bm[key]!;
+    }
+    return bm.NORMAL ?? 0;
+  }
+  return NATIVE_GPU_BLENDS.has(b) || isCanvasRenderer ? b : "normal";
+}
+
+/** True when the active PIXI renderer is WebGL (as opposed to PIXI's Canvas2D renderer). */
+export function isWebGLRenderer(): boolean {
+  const r = (globalThis as { canvas?: FoundryCanvas }).canvas?.app?.renderer;
+  return !!r?.gl;
+}
+
+/** Create a PIXI.AlphaFilter for isolated group/hot-layer opacity, or null if unavailable. */
+export function createAlphaFilter(alpha: number, blendMode?: number | string): PIXI.AlphaFilter | null {
+  const Ctor = (globalThis as { PIXI?: { AlphaFilter?: typeof PIXI.AlphaFilter } }).PIXI?.AlphaFilter;
+  if (!Ctor) return null;
+  const filter = new Ctor(alpha);
+  if (blendMode !== undefined) filter.blendMode = blendMode;
+  return filter;
+}
+
+/**
+ * Probe whether WebGL backdrop-copy blending is supported on the running renderer.
+ * Requires a live WebGL context with copyTexSubImage2D, PIXI.Filter, and readable framebuffer.
+ */
+export function detectBackdropBlendSupport(): boolean {
+  const pixi = (globalThis as { PIXI?: { Filter?: unknown } }).PIXI;
+  const r = (globalThis as { canvas?: FoundryCanvas }).canvas?.app?.renderer as
+    (PIXI.Renderer & { options?: { backgroundAlpha?: number; useContextAlpha?: boolean } }) | undefined;
+  const gl = r?.gl;
+  if (!pixi?.Filter || !gl || gl.isContextLost()) return false;
+  if (typeof gl.copyTexSubImage2D !== "function") return false;
+  // Main framebuffer cannot safely copyTex when context alpha is explicitly disabled on some drivers.
+  if (r?.options?.useContextAlpha === false) return false;
+  return true;
 }
 
 /** The FilePicker API (`foundry.applications.apps.FilePicker` in v13/v14; the v12 global as a fallback). */

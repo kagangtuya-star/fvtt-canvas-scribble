@@ -41,6 +41,7 @@ export class MediaLayer {
   readonly #chunks = new Map<string, ChunkView>();
   readonly #mulGroup: PIXI.Container;
   readonly #addGroup: PIXI.Container;
+  #opacity = 1;
 
   constructor() {
     this.container = new PIXI.Container();
@@ -56,6 +57,21 @@ export class MediaLayer {
 
   get size(): number {
     return this.#chunks.size;
+  }
+
+  get opacity(): number {
+    return this.#opacity;
+  }
+
+  /**
+   * Setting the same alpha on both the MULTIPLY (T²) and ADD (R) passes gives
+   * exact `lerp(map, R + T²·map, α)` under premultiplied alpha blending.
+   */
+  set opacity(value: number) {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(value) ? value : 1));
+    this.#opacity = clamped;
+    this.#mulGroup.alpha = clamped;
+    this.#addGroup.alpha = clamped;
   }
 
   /** Ground elevation of the viewed level (v14), like the "below" scribbles. */

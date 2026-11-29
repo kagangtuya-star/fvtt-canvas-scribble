@@ -1295,6 +1295,7 @@ export function compositeItem(
   view: View,
   region: { x: number; y: number; w: number; h: number },
   alpha = 1,
+  live = false,
 ): void {
   const rw = Math.ceil(region.w);
   const rh = Math.ceil(region.h);
@@ -1305,7 +1306,7 @@ export function compositeItem(
   const s = ctx2d(scratch);
   s.setTransform(1, 0, 0, 1, 0, 0);
   s.clearRect(0, 0, rw, rh);
-  paintItemLayer(s, item, { scale: view.scale, ox: view.ox - region.x, oy: view.oy - region.y });
+  paintItemLayer(s, item, { scale: view.scale, ox: view.ox - region.x, oy: view.oy - region.y }, live);
   target.save();
   target.setTransform(1, 0, 0, 1, 0, 0);
   target.globalCompositeOperation = toCanvasBlend(effectiveBlend(item));

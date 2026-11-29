@@ -50,6 +50,18 @@ declare namespace PIXI {
     updateUvs(): void;
     destroy(destroyBase?: boolean): void;
   }
+  class Filter {
+    constructor(vertexSrc?: string | null, fragmentSrc?: string | null, uniforms?: Record<string, unknown>);
+    uniforms: Record<string, any>;
+    blendMode: number | string;
+    enabled: boolean;
+    padding: number;
+    apply(filterManager: any, input: any, output: any, clearMode: number, currentState?: any): void;
+  }
+  class AlphaFilter extends Filter {
+    constructor(alpha?: number);
+    alpha: number;
+  }
   class DisplayObject {
     position: ObservablePoint;
     scale: ObservablePoint;
@@ -62,6 +74,7 @@ declare namespace PIXI {
     name: string | null;
     parent: Container | null;
     worldTransform: Matrix;
+    filters: Filter[] | null;
     destroy(options?: unknown): void;
   }
   class Container extends DisplayObject {
@@ -69,6 +82,7 @@ declare namespace PIXI {
     sortableChildren: boolean;
     interactiveChildren: boolean;
     addChild<T extends DisplayObject>(child: T): T;
+    addChildAt<T extends DisplayObject>(child: T, index: number): T;
     removeChild<T extends DisplayObject>(child: T): T;
     removeChildren(): DisplayObject[];
     sortChildren(): void;
@@ -80,7 +94,25 @@ declare namespace PIXI {
     height: number;
     blendMode: number | string;
   }
-  const BLEND_MODES: { NORMAL: number; ADD: number; MULTIPLY: number; SCREEN: number; OVERLAY?: number };
+  const BLEND_MODES: {
+    NORMAL: number;
+    ADD: number;
+    MULTIPLY: number;
+    SCREEN: number;
+    OVERLAY?: number;
+    DARKEN?: number;
+    LIGHTEN?: number;
+    COLOR_DODGE?: number;
+    COLOR_BURN?: number;
+    HARD_LIGHT?: number;
+    SOFT_LIGHT?: number;
+    DIFFERENCE?: number;
+    EXCLUSION?: number;
+    HUE?: number;
+    SATURATION?: number;
+    COLOR?: number;
+    LUMINOSITY?: number;
+  };
   class Graphics extends Container {
     clear(): this;
     lineStyle(options: {

@@ -45,10 +45,56 @@ export interface SpriteFrame {
   deadline: number;
 }
 
+export interface CoverageSource {
+  /** Paint the clipping alpha coverage for `bounds` into `ctx` using `view`. Returns false if completely empty. */
+  drawCoverage(ctx: CanvasRenderingContext2D, bounds: Bounds, view: { scale: number; ox: number; oy: number }): boolean;
+}
+
+let clipScratch: HTMLCanvasElement | null = null;
+
+/**
+ * Clip a rasterised item canvas against `coverageSource` via `destination-in`
+ * (used for live Alpha Lock and live layer-mask previews).
+ */
+export function clipRaster(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  bounds: Bounds,
+  view: { scale: number; ox: number; oy: number },
+  coverageSource: CoverageSource,
+): void {
+  if (width <= 0 || height <= 0) return;
+  if (!clipScratch || clipScratch.width < width || clipScratch.height < height) {
+    clipScratch = document.createElement("canvas");
+    clipScratch.width = Math.max(width, clipScratch.width);
+    clipScratch.height = Math.max(height, clipScratch.height);
+  }
+  const cctx = clipScratch.getContext("2d");
+  if (!cctx) return;
+  cctx.setTransform(1, 0, 0, 1, 0, 0);
+  cctx.globalCompositeOperation = "source-over";
+  cctx.globalAlpha = 1;
+  cctx.clearRect(0, 0, width, height);
+  const hasCoverage = coverageSource.drawCoverage(cctx, bounds, view);
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (!hasCoverage) {
+    ctx.clearRect(0, 0, width, height);
+  } else {
+    ctx.globalCompositeOperation = "destination-in";
+    ctx.globalAlpha = 1;
+    ctx.drawImage(clipScratch, 0, 0, width, height, 0, 0, width, height);
+  }
+  ctx.restore();
+}
+
 export class SpriteSet {
   readonly container: PIXI.Container;
   readonly #sprites = new Map<string, ItemSprite>();
   #orderDirty = false;
+  /** Optional clipping source for live alpha-lock or masked layers. */
+  clipFor: ((entry: Entry) => CoverageSource | null) | null = null;
 
   constructor() {
     this.container = new PIXI.Container();
@@ -189,7 +235,16 @@ export class SpriteSet {
     else s.tex.resize(w, h);
 
     // A new sample can change an already painted spline segment and its dabs.
-    paintItemLayer(s.tex.ctx, item, { scale, ox: PAD - b[0] * scale, oy: PAD - b[1] * scale }, live);
+    const view = { scale, ox: PAD - b[0] * scale, oy: PAD - b[1] * scale };
+    const paintItem =
+      item.role === "mask"
+        ? { ...item, color: item.style.mop === "hide" ? "#e0483e" : "#4caf6a", style: { ...item.style, halo: false } }
+        : item;
+    paintItemLayer(s.tex.ctx, paintItem, view, live);
+    if (item.role !== "mask") {
+      const cov = this.clipFor?.(s.entry);
+      if (cov) clipRaster(s.tex.ctx, w, h, b, view, cov);
+    }
     s.tex.upload();
     const texture = s.tex.texture;
     if (!s.sprite) {
@@ -198,7 +253,7 @@ export class SpriteSet {
       s.sprite.zIndex = s.order;
       this.container.addChild(s.sprite);
     } else if (s.sprite.texture !== texture) s.sprite.texture = texture;
-    s.sprite.blendMode = pixiBlendMode(effectiveBlend(item));
+    s.sprite.blendMode = pixiBlendMode(item.role === "mask" ? "normal" : effectiveBlend(item));
     s.sprite.position.set(b[0] - PAD / scale, b[1] - PAD / scale);
     s.sprite.scale.set(1 / scale);
     s.scale = target;
