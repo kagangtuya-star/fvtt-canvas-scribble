@@ -23,6 +23,8 @@ import type { ToolHost } from "../src/tools/gestures.ts";
 import { ALICE, BOB, GM, SCENE, makeItem } from "./helpers.ts";
 
 const env = (m: Record<string, unknown>) => ({ v: PROTOCOL_VERSION, scene: SCENE, ...m });
+const del = (id: string) => ({ opId: `op-${id}`, id, baseRevision: 0, kind: "delete" });
+const item0 = "Item000000000001";
 
 describe("parseMessage", () => {
   it("accepts every well-formed message type", () => {
@@ -34,9 +36,14 @@ describe("parseMessage", () => {
       env({ t: "b", updates: [points, { t: "s", item }] }),
       env({ t: "e", item, persist: true }),
       env({ t: "x", id: item.id }),
-      env({ t: "d", ids: [item.id] }),
-      env({ t: "u", item }),
-      env({ t: "c", scope: "allTemp" }),
+      env({ t: "w", to: GM, ops: [{ opId: "op1", id: item.id, baseRevision: 0, kind: "update", payload: item }] }),
+      env({ t: "w", to: GM, ops: [{ opId: "op2", id: item.id, baseRevision: 0, kind: "delete" }] }),
+      env({ t: "W", to: ALICE, results: [{ opId: "op1", id: item.id, ok: true, revision: 1 }] }),
+      env({ t: "W", to: ALICE, results: [{ opId: "op2", id: item.id, ok: false, revision: 3, reason: "conflict" }] }),
+      env({ t: "a", items: [item], gone: [] }),
+      env({ t: "a", items: [], gone: [[item.id, 2]] }),
+      env({ t: "g", placements: [{ author: ALICE, id: item.id, revision: 1, layer: "above" }] }),
+      env({ t: "c", scope: "media" }),
       env({ t: "q" }),
       env({ t: "r", to: ALICE, items: [item] }),
       env({ t: "n", to: ALICE, id: item.id, reason: "budget" }),
@@ -48,7 +55,11 @@ describe("parseMessage", () => {
     const bad = [
       null,
       [],
-      { ...env({ t: "q" }), v: 2 },
+      { ...env({ t: "q" }), v: 1 },
+      { ...env({ t: "q" }), v: PROTOCOL_VERSION + 1 },
+      env({ t: "d", ids: [item0] }),
+      env({ t: "u", item: {} }),
+      env({ t: "U", items: [{}] }),
       { ...env({ t: "q" }), scene: "../../etc" },
       env({ t: "zz" }),
       env({ t: "s", item: "nope" }),
@@ -57,9 +68,15 @@ describe("parseMessage", () => {
       env({ t: "b", updates: [] }),
       env({ t: "b", updates: [{ t: "e", item: {} }] }),
       env({ t: "b", updates: Array.from({ length: MAX_LIVE_BATCH + 1 }, () => ({ t: "s", item: {} })) }),
-      env({ t: "d", ids: Array.from({ length: MAX_BATCH + 1 }, (_, i) => `id${i}`) }),
-      env({ t: "d", ids: ["ok", { evil: 1 }] }),
+      env({ t: "w", to: GM, ops: Array.from({ length: MAX_BATCH + 1 }, (_, i) => del(`id${i}`)) }),
+      env({ t: "w", to: GM, ops: [del("ok"), { evil: 1 }] }),
+      env({ t: "W", to: ALICE, results: [{ opId: "op1", id: "a", ok: false, revision: 1, reason: "nope" }] }),
+      env({ t: "a", items: [], gone: [] }),
+      env({ t: "a", items: [], gone: [["a", -5]] }),
+      env({ t: "g", placements: [{ author: ALICE, id: "mark", revision: 0, layer: "above" }] }),
+      env({ t: "g", placements: [{ author: ALICE, id: "mark", revision: 1, layer: "above", mask: false }] }),
       env({ t: "c", scope: "everything" }),
+      env({ t: "c", scope: "allTemp" }),
       env({ t: "r", to: ALICE, items: Array.from({ length: MAX_BATCH + 1 }, () => ({})) }),
     ];
     for (const m of bad) assert.equal(parseMessage(m), null, JSON.stringify(m)?.slice(0, 80));
@@ -77,7 +94,7 @@ describe("parseMessage", () => {
     const update = { t: "p", id: "a", from: 0, pts: "x".repeat(60), ang: "a".repeat(12) };
     assert.deepEqual(messageCost(parseMessage(env({ t: "b", updates: [update, update] }))!), [1, 24, 0]);
     assert.equal(
-      messageCost(parseMessage(env({ t: "d", ids: Array.from({ length: 25 }, (_, i) => `id${i}`) }))!)[2],
+      messageCost(parseMessage(env({ t: "w", to: GM, ops: Array.from({ length: 25 }, (_, i) => del(`id${i}`)) }))!)[2],
       3,
     );
   });

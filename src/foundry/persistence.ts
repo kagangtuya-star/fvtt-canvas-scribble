@@ -10,6 +10,7 @@ import { deletion, deletionField } from "./compat.ts";
  *
  *   flags.canvas-scribble.items.<id>  = WireItem   (one key per item)
  *   flags.canvas-scribble.layers.<id> = WireLayer  (one key per layer/group)
+ *   flags.canvas-scribble.tombs.<id>  = { r, a, t } (deleted item: tombstone revision, author, time)
  *   flags.canvas-scribble.ref         = { w, h }   (reference scene size of the coordinates)
  *
  * One key per item/layer keeps every write a small diff (adding a stroke never
@@ -20,7 +21,18 @@ import { deletion, deletionField } from "./compat.ts";
 
 export const FLAG_ITEMS = "items";
 export const FLAG_LAYERS = "layers";
+export const FLAG_TOMBS = "tombs";
 export const FLAG_REF = "ref";
+
+/** Newest tombstones kept per scene; restoring an older deletion reports a conflict. */
+export const MAX_TOMBS = 512;
+
+/** A deleted permanent item: the revision its deletion received, its author and when (ms). */
+export interface Tomb {
+  r: number;
+  a: string;
+  t: number;
+}
 
 export interface SceneRef {
   w: number;
@@ -61,6 +73,19 @@ const LAYER_OPTIONAL = ["lock", "alock", "clip", "mask", "min", "aud"] as const;
 export function rawItems(scene: FoundryScene): Record<string, unknown> {
   const items = flagsOf(scene)[FLAG_ITEMS];
   return items && typeof items === "object" ? (items as Record<string, unknown>) : {};
+}
+
+/** Raw stored tombstones (unvalidated). Scenes saved before tombstones existed have none. */
+export function rawTombs(scene: FoundryScene): Record<string, unknown> {
+  const tombs = flagsOf(scene)[FLAG_TOMBS];
+  return tombs && typeof tombs === "object" ? (tombs as Record<string, unknown>) : {};
+}
+
+export function readTomb(raw: unknown): Tomb | null {
+  if (!isRecord(raw)) return null;
+  const { r, a, t } = raw;
+  if (!Number.isInteger(r) || (r as number) < 0 || typeof a !== "string" || !USER_ID.test(a)) return null;
+  return { r: r as number, a, t: Number.isFinite(t) ? (t as number) : 0 };
 }
 
 /** Raw stored layer nodes (unvalidated). */
@@ -148,12 +173,19 @@ function measureUsage(items: Iterable<unknown>, layers: Iterable<unknown>) {
 
 export type WriteRefusal = "budget" | "count";
 
+type Done = (ok: boolean) => void;
+
 interface Pending {
   scene: FoundryScene;
   sets: Map<string, WireItem>;
   deletes: Set<string>;
+  tombSets: Map<string, Tomb>;
+  tombDeletes: Set<string>;
   layerSets: Map<string, WireLayer>;
   layerDeletes: Set<string>;
+  /** Called once the batch holding the item's latest change is written (or failed). */
+  done: Map<string, Done[]>;
+  layerDone: Done[];
   /** Stored usage when the batch was opened (computed once per batch). */
   base: { bytes: number; count: number; layerCount: number };
   addedBytes: number;
@@ -185,6 +217,10 @@ export class SceneWriter {
         scene,
         sets: new Map(),
         deletes: new Set(),
+        tombSets: new Map(),
+        tombDeletes: new Set(),
+        done: new Map(),
+        layerDone: [],
         layerSets: new Map(),
         layerDeletes: new Set(),
         base: this.#writing.some((batch) => batch.scene.id === scene.id)
@@ -199,8 +235,18 @@ export class SceneWriter {
     return p;
   }
 
-  /** Queue an item write. Returns a refusal reason when the scene's budget would be exceeded. */
-  write(scene: FoundryScene, item: ScribbleItem): WriteRefusal | null {
+  #onDone(p: Pending, id: string, done?: Done): void {
+    if (!done) return;
+    const list = p.done.get(id);
+    if (list) list.push(done);
+    else p.done.set(id, [done]);
+  }
+
+  /**
+   * Queue an item write (and drop its tombstone: a restore). Returns a refusal reason when the scene's budget
+   * would be exceeded; otherwise `done` reports whether the Scene update succeeded.
+   */
+  write(scene: FoundryScene, item: ScribbleItem, done?: Done): WriteRefusal | null {
     const wire = toWire(item);
     const size = wireSize(wire);
     const p = this.#batch(scene);
@@ -229,6 +275,9 @@ export class SceneWriter {
     }
     p.deletes.delete(item.id);
     p.sets.set(item.id, wire);
+    p.tombSets.delete(item.id);
+    p.tombDeletes.add(item.id);
+    this.#onDone(p, item.id, done);
     this.#schedule();
     return null;
   }
@@ -282,6 +331,23 @@ export class SceneWriter {
     return undefined;
   }
 
+  layerDeleting(scene: FoundryScene, id: string): boolean {
+    for (const p of this.#latestBatches(scene)) {
+      if (p.layerDeletes.has(id)) return true;
+      if (p.layerSets.has(id)) return false;
+    }
+    return false;
+  }
+
+  /** The tombstone of a deleted item, including queued and in-flight deletions and restores. */
+  currentTomb(scene: FoundryScene, id: string): Tomb | null {
+    for (const p of this.#latestBatches(scene)) {
+      if (p.tombSets.has(id)) return p.tombSets.get(id)!;
+      if (p.tombDeletes.has(id)) return null;
+    }
+    return readTomb(rawTombs(scene)[id]);
+  }
+
   *#latestBatches(scene: FoundryScene): Generator<Pending> {
     const pending = this.#pending.get(scene.id);
     if (pending) yield pending;
@@ -314,44 +380,40 @@ export class SceneWriter {
     return layers;
   }
 
-  /** Queue a layer removal and all resulting item changes as one batch. */
-  removeLayers(
-    scene: FoundryScene,
-    ids: string[],
-    deleteItems: string[],
-    moveItems: ScribbleItem[],
-  ): WriteRefusal | null {
-    const previous = this.#pending.get(scene.id);
-    if (previous && moveItems.length) {
-      this.#pending.set(scene.id, { ...previous, sets: new Map(previous.sets), deletes: new Set(previous.deletes) });
-    }
-    for (const item of moveItems) {
-      const refusal = this.write(scene, item);
-      if (!refusal) continue;
-      if (previous) this.#pending.set(scene.id, previous);
-      else this.#pending.delete(scene.id);
-      return refusal;
-    }
-    if (deleteItems.length) this.delete(scene, deleteItems);
-    this.deleteLayers(scene, ids);
-    return null;
-  }
-
-  delete(scene: FoundryScene, ids: Iterable<string>): void {
-    const p = this.#batch(scene);
+  /**
+   * Queue deletions. Each existing item leaves a tombstone one revision above its last one; returns those
+   * tombstone revisions. `done` runs once per id with the Scene update's outcome.
+   */
+  delete(scene: FoundryScene, ids: Iterable<string>, done?: Done): Map<string, number> {
+    const tombs = new Map<string, number>();
+    const now = Date.now();
     for (const id of ids) {
+      const current = this.currentItem(scene, id) as Partial<WireItem> | undefined;
+      const p = this.#batch(scene);
+      if (current && typeof current === "object") {
+        const revision = Number.isInteger(current.revision) ? current.revision! : 0;
+        const author = typeof current.author === "string" && USER_ID.test(current.author) ? current.author : "";
+        if (author) {
+          p.tombSets.set(id, { r: revision + 1, a: author, t: now });
+          p.tombDeletes.delete(id);
+          tombs.set(id, revision + 1);
+        }
+      }
       p.sets.delete(id);
       p.deletes.add(id);
+      this.#onDone(p, id, done);
     }
     this.#schedule();
+    return tombs;
   }
 
-  deleteLayers(scene: FoundryScene, ids: Iterable<string>): void {
+  deleteLayers(scene: FoundryScene, ids: Iterable<string>, done?: Done): void {
     const p = this.#batch(scene);
     for (const id of ids) {
       p.layerSets.delete(id);
       p.layerDeletes.add(id);
     }
+    if (done) p.layerDone.push(done);
     this.#schedule();
   }
 
@@ -385,24 +447,71 @@ export class SceneWriter {
       for (const [id, wire] of p.layerSets)
         data[`${layerBase}.${id}`] = wirePatch(storedLayers[id], wire, LAYER_OPTIONAL);
 
-      if (p.sets.size && !flagsOf(p.scene)[FLAG_REF]) data[`flags.${MODULE_ID}.${FLAG_REF}`] = sceneSize(p.scene);
-      if (!Object.keys(data).length) continue;
-      try {
-        await p.scene.update(data, { render: false, animate: false });
-      } catch (err) {
-        this.onError?.(err);
+      const tombBase = `flags.${MODULE_ID}.${FLAG_TOMBS}`;
+      const storedTombs = rawTombs(p.scene);
+      for (const id of p.tombDeletes) if (id in storedTombs) Object.assign(data, deletion(tombBase, id));
+      // Sort both sets together; for equal timestamps, new writes follow existing tombstones.
+      const tombs = new Map(Object.entries(storedTombs).filter(([id]) => !p.tombDeletes.has(id)));
+      for (const [id, tomb] of p.tombSets) {
+        tombs.delete(id);
+        tombs.set(id, tomb);
       }
+      if (tombs.size > MAX_TOMBS) {
+        const oldest = [...tombs].sort((a, b) => (readTomb(a[1])?.t ?? 0) - (readTomb(b[1])?.t ?? 0));
+        for (const [id] of oldest.slice(0, tombs.size - MAX_TOMBS)) {
+          tombs.delete(id);
+          p.tombSets.delete(id);
+          p.tombDeletes.add(id);
+          if (id in storedTombs) Object.assign(data, deletion(tombBase, id));
+        }
+      }
+      for (const [id, tomb] of p.tombSets) {
+        if (tombs.has(id)) data[`${tombBase}.${id}`] = tomb;
+      }
+
+      if (p.sets.size && !flagsOf(p.scene)[FLAG_REF]) data[`flags.${MODULE_ID}.${FLAG_REF}`] = sceneSize(p.scene);
+      let ok = true;
+      if (Object.keys(data).length) {
+        try {
+          await p.scene.update(data, { render: false, animate: false });
+        } catch (err) {
+          ok = false;
+          this.onError?.(err);
+        }
+      }
+      if (!ok) this.#dropDependents(p);
+      for (const list of p.done.values()) for (const done of list) done(ok);
+      for (const done of p.layerDone) done(ok);
     }
     this.#writing = [];
   }
 
+  /** Changes queued after a failed batch were based on its state: fail them instead of writing them. */
+  #dropDependents(failed: Pending): void {
+    const next = this.#pending.get(failed.scene.id);
+    if (!next) return;
+    const ids = new Set([...failed.sets.keys(), ...failed.deletes]);
+    for (const id of ids) {
+      if (!next.sets.has(id) && !next.deletes.has(id)) continue;
+      next.sets.delete(id);
+      next.deletes.delete(id);
+      next.tombSets.delete(id);
+      next.tombDeletes.delete(id);
+      const list = next.done.get(id);
+      next.done.delete(id);
+      for (const done of list ?? []) done(false);
+    }
+  }
+
   /** Wait for queued writes (tests, scene change). */
   async drain(): Promise<void> {
-    if (this.#timer) {
-      clearTimeout(this.#timer);
-      this.#timer = null;
-      this.#inflight = this.#inflight.then(() => this.#flush());
-    }
-    await this.#inflight;
+    do {
+      if (this.#timer) {
+        clearTimeout(this.#timer);
+        this.#timer = null;
+        this.#inflight = this.#inflight.then(() => this.#flush());
+      }
+      await this.#inflight;
+    } while (this.#timer);
   }
 }

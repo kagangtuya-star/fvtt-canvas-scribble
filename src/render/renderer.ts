@@ -1,3 +1,4 @@
+import type { StoreView } from "../core/display.ts";
 import type { Bounds } from "../core/geometry.ts";
 import { BASE_LAYER_ID, sanitizeTree } from "../core/layers.ts";
 import type { LayerBlend, LayerTree } from "../core/layers.ts";
@@ -34,6 +35,8 @@ import type { TileFrame } from "./tiles.ts";
 
 export interface RenderHost {
   readonly store: ItemStore;
+  /** What is shown: the store with local previews on top (defaults to `store`). */
+  readonly display?: StoreView;
   /** Server time (ms). */
   now(): number;
   map(): MapSpace | null;
@@ -648,10 +651,14 @@ export class SceneRenderer {
     this.#screenRoot.eventMode = "none";
     this.#screenRoot.interactiveChildren = false;
     targets.overlay.addChild(this.#screenRoot);
-    this.#off = host.store.on((e) => this.#onStore(e));
-    for (const entry of host.store.values()) this.#route(entry);
+    this.#off = this.#items.on((e) => this.#onStore(e));
+    for (const entry of this.#items.values()) this.#route(entry);
     this.syncLayers();
     targets.ticker.add(this.#tick, this, PIXI.UPDATE_PRIORITY.NORMAL);
+  }
+
+  get #items(): StoreView {
+    return this.#host.display ?? this.#host.store;
   }
 
   /** Hide or show every scribble for this client. */
@@ -682,7 +689,7 @@ export class SceneRenderer {
     for (const plane of Object.values(this.#map)) plane.clear();
     for (const root of this.#screen.values()) root.clear();
     this.#where.clear();
-    for (const entry of this.#host.store.values()) this.#route(entry);
+    for (const entry of this.#items.values()) this.#route(entry);
     this.syncLayers();
   }
 
@@ -691,7 +698,7 @@ export class SceneRenderer {
     const before = this.#editingTextId;
     this.#editingTextId = id;
     if (before && before !== id) {
-      const entry = this.#host.store.get(before);
+      const entry = this.#items.get(before);
       if (entry) this.#route(entry);
     }
     if (id) this.#unroute(id);
@@ -702,7 +709,7 @@ export class SceneRenderer {
     const before = this.#transient;
     this.#transient = ids ?? new Set();
     for (const id of new Set([...before, ...this.#transient])) {
-      const entry = this.#host.store.get(id);
+      const entry = this.#items.get(id);
       if (entry) this.#route(entry);
     }
   }
@@ -772,7 +779,7 @@ export class SceneRenderer {
     const frame = ++this.#frameNo;
     if (now - this.#lastSweep > SWEEP_INTERVAL_MS || now < this.#lastSweep) {
       this.#lastSweep = now;
-      host.store.sweep(now);
+      this.#items.sweep(now);
     }
     if (this.#hidden) return;
     const res = host.resolution();

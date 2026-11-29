@@ -17,10 +17,11 @@ import {
 } from "./core/codec.ts";
 import { boundsOf, simplifyToLimit } from "./core/geometry.ts";
 import type { Bounds } from "./core/geometry.ts";
+import { DisplayStore } from "./core/display.ts";
 import { History } from "./core/history.ts";
 import { affineOf, applyPt, conjugate, IDENTITY } from "./core/matrix.ts";
 import type { Mat3, Pt } from "./core/matrix.ts";
-import type { Command, HistoryExecutor } from "./core/history.ts";
+import type { Command, HistoryExecutor, ItemChange, Recorded } from "./core/history.ts";
 import { goneAt } from "./core/lifetime.ts";
 import {
   BASE_LAYER_ID,
@@ -47,7 +48,16 @@ import { SCHEMA_VERSION } from "./core/types.ts";
 import type { BrushId, EraseMask, Kind, MapLayer, Mode, ScribbleItem, WireItem } from "./core/types.ts";
 import { luminance, randomId } from "./core/util.ts";
 import { activeGM, userColor, viewedLevel } from "./foundry/compat.ts";
-import { rawItems, rawLayers, readStored, readStoredLayer, sceneRef, SceneWriter } from "./foundry/persistence.ts";
+import {
+  rawItems,
+  rawLayers,
+  rawTombs,
+  readStored,
+  readStoredLayer,
+  readTomb,
+  sceneRef,
+  SceneWriter,
+} from "./foundry/persistence.ts";
 import * as settings from "./foundry/settings.ts";
 import { t, tf } from "./i18n.ts";
 import { MEDIA_BRUSHES, resolveMediaParams } from "./media/brushes.ts";
@@ -57,7 +67,17 @@ import { MAX_MEDIA_SIZE } from "./media/ops.ts";
 import { LiveSender, Net } from "./net/net.ts";
 import type { Inbound, SocketLike } from "./net/net.ts";
 import { MAX_LAYER_BATCH, MAX_UPDATE_BATCH } from "./net/protocol.ts";
-import type { ClearScope, LayerDeleteItems, Message } from "./net/protocol.ts";
+import type {
+  ClearScope,
+  LayerDeleteItems,
+  Message,
+  OpFailure,
+  OpKind,
+  OpResult,
+  WirePlacement,
+  WireTomb,
+  WriteOp,
+} from "./net/protocol.ts";
 import type { RenderHost } from "./render/renderer.ts";
 import {
   activeBrushId,
@@ -118,11 +138,84 @@ type Level = "info" | "warn" | "error";
 const LIVE_STALE_MS = 10_000;
 /** Live transform previews are re-applied at most this often (ms). */
 const TRANSFORM_FRAME_MS = 16;
-/** Socket payload kept under this many characters per `U` message. */
+/** Socket payload kept under this many characters per write message. */
 const UPDATE_CHUNK_CHARS = 180_000;
 
 /** Ruler creation presets. */
 export type RulerPreset = "perspective1" | "perspective2" | "perspective3" | "curve";
+
+/** A conditional write this client asks an arbiter for. */
+interface OpRequest {
+  opId: string;
+  id: string;
+  kind: OpKind;
+  /** Revision the change is based on (the tombstone's for `restore`). */
+  base: number;
+  /** Replacement (`update`, `restore`) or the current item (`delete`, used for routing). */
+  item: ScribbleItem;
+  /** May wait for this client's own in-flight request on the same item and continue from its result. */
+  chain: boolean;
+}
+
+export interface OpOutcome {
+  ok: boolean;
+  /** Confirmed revision when accepted; the arbiter's revision on conflict (-1 unknown). */
+  revision: number;
+  /** Revision the request was finally based on. */
+  base: number;
+  reason?: OpFailure;
+  uncertain?: true;
+}
+
+interface PendingOp {
+  req: OpRequest;
+  /** Arbiter user id. */
+  to: string;
+  settle: (outcome: OpOutcome) => void;
+  timer?: ReturnType<typeof setTimeout>;
+  sent?: boolean;
+  onLate?: (req: OpRequest, revision: number) => void;
+}
+
+interface LayerRemoval {
+  to: string;
+  ids: string[];
+  done: (ok: boolean) => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+/** Changes made by a user action: `after: null` deletes. */
+interface EditChange {
+  before: ScribbleItem;
+  after: ScribbleItem | null;
+}
+
+/** Arbiter-side memory of answered op ids (duplicates get the same answer; null = still being decided). */
+const SEEN_OPS = 2 * (LIMITS.maxPersistentItems + LIMITS.maxTemporaryTotal);
+/** Known versions are kept this long (ms) to reject late or replayed copies. */
+const KNOWN_MS = 5 * 60_000;
+const KNOWN_MAX = 4096;
+const OWN_TOMBS = 512;
+const MAX_APPLIED_LOOKUP = 1024;
+
+/** Split into socket-sized chunks: at most `MAX_UPDATE_BATCH` entries and about `UPDATE_CHUNK_CHARS`. */
+function chunked<T>(list: readonly T[], size: (value: T) => number): T[][] {
+  const out: T[][] = [];
+  let batch: T[] = [];
+  let chars = 0;
+  for (const value of list) {
+    const n = size(value);
+    if (batch.length && (batch.length >= MAX_UPDATE_BATCH || chars + n > UPDATE_CHUNK_CHARS)) {
+      out.push(batch);
+      batch = [];
+      chars = 0;
+    }
+    batch.push(value);
+    chars += n;
+  }
+  if (batch.length) out.push(batch);
+  return out;
+}
 
 interface Transforming {
   handle: TransformHandle;
@@ -154,8 +247,30 @@ interface RegionSelect {
  * messages after re-validating them, and keeps Scene-flag data in sync.
  */
 export class Session implements ToolHost, RenderHost {
+  /** Confirmed items only. Previews and unconfirmed edits live in {@link display}. */
   readonly store = new ItemStore();
+  /** What this client shows and interacts with: the store with local previews on top. */
+  readonly display = new DisplayStore(this.store);
   readonly history = new History();
+  /** Requests waiting for their arbiter, by op id. */
+  readonly #ops = new Map<string, PendingOp>();
+  /** Sent requests whose outcome is unknown: still accept their authenticated answers. */
+  readonly #uncertainOps = new Map<string, { op: PendingOp; at: number }>();
+  readonly #layerRemovals = new Map<string, LayerRemoval>();
+  /** The newest own in-flight request per item id. */
+  readonly #inflight = new Map<string, { opId: string; base: number; waiters: ((o: OpOutcome) => void)[] }>();
+  readonly #idle: (() => void)[] = [];
+  /** Highest version (or tombstone) of each item this client knows; late or replayed copies below it are ignored. */
+  readonly #known = new Map<string, { rev: number; gone: boolean; at: number }>();
+  /** Tombstones of this client's own deleted temporary items (it arbitrates their restores). */
+  readonly #ownTombs = new Map<string, number>();
+  /** Sender-scoped: a deletion for an unknown id cannot reserve another author's id. */
+  readonly #tempTombs = new Map<string, { rev: number; at: number }>();
+  /** Restricted placements require direct evidence of an authorised request. */
+  readonly #placements = new Map<string, number>();
+  readonly #placementGrants = new Map<string, { placement: WirePlacement; at: number }>();
+  readonly #waitingApplied = new Map<string, { wire: WireItem; at: number }>();
+  readonly #seenOps = new Map<string, OpResult | null>();
   readonly net: Net;
   readonly #live: LiveSender;
   readonly writer: SceneWriter;
@@ -170,7 +285,11 @@ export class Session implements ToolHost, RenderHost {
   #eraser: {
     gesture: EraserGesture;
     partial: boolean;
-    deleted: ScribbleItem[];
+    /** Whole-item eraser: accepted deletions, recorded as one step once the gesture ended and all answered. */
+    deleted: ItemChange[];
+    waiting: number;
+    ended: boolean;
+    /** Partial eraser: each touched item as it was when the eraser first reached it (the request's base). */
     before: Map<string, Entry>;
     lastPreview: number;
     limited: boolean;
@@ -227,6 +346,7 @@ export class Session implements ToolHost, RenderHost {
     this.prefs = settings.loadPrefs();
     this.net = new Net(socket, game.users, game.user.id);
     this.net.log = (text, data) => this.log(text, data);
+    this.net.onVersionMismatch = (user) => this.notify("warn", "Notify.ProtocolMismatch", { name: user.name ?? "?" });
     this.net.onMessage((input) => this.#receive(input));
     this.#live = new LiveSender(this.net);
     this.writer = new SceneWriter(settings.budgetBytes);
@@ -296,7 +416,15 @@ export class Session implements ToolHost, RenderHost {
     // A redraw of the same scene (config change, level switch…) keeps temporary marks and history.
     const stash = this.#stash?.scene === scene.id ? this.#stash : null;
     this.#stash = null;
-    if (!stash) this.history.clear();
+    if (!stash) {
+      this.history.clear();
+      this.#known.clear();
+      this.#ownTombs.clear();
+      this.#tempTombs.clear();
+      this.#placements.clear();
+      this.#placementGrants.clear();
+      this.#waitingApplied.clear();
+    }
     this.scene = scene;
     this.net.scene = scene.id;
     this.guides = settings.loadGuides(scene.id);
@@ -347,6 +475,10 @@ export class Session implements ToolHost, RenderHost {
     this.layerPreview = null;
     this.#explicitActiveLayer = false;
     this.#live.clear();
+    // Requests of the old scene can no longer be confirmed here; settling them also releases waiting undo steps.
+    for (const opId of [...this.#ops.keys()]) this.#settleOp(opId, { ok: false, revision: -1, reason: "failed" });
+    this.#uncertainOps.clear();
+    for (const opId of this.#layerRemovals.keys()) this.#finishLayerRemoval(opId, false);
     for (const timer of this.#pendingTimers.values()) clearTimeout(timer);
     this.#pendingTimers.clear();
     this.#liveSeen.clear();
@@ -402,15 +534,26 @@ export class Session implements ToolHost, RenderHost {
     const raw = rawItems(scene);
     const relay = this.isRelay;
     const now = this.now();
+    const tombs = rawTombs(scene);
+    for (const [id, raw] of Object.entries(tombs)) {
+      const tomb = readTomb(raw);
+      if (tomb && (this.store.get(id)?.item.revision ?? -1) <= tomb.r) this.#remember(id, tomb.r, true);
+    }
     const present = new Set<string>();
     for (const [id, data] of Object.entries(raw)) {
       if (!data || typeof data !== "object") continue;
       if (relay && !this.writer.currentItem(scene, id)) continue;
-      present.add(id);
       const existing = this.store.get(id);
       const w = data as Partial<WireItem>;
+      const revision = Number.isInteger(w.revision) ? w.revision! : 0;
+      const known = this.#known.get(id);
+      if (known?.gone && known.rev >= revision) continue;
+      present.add(id);
       const queued = relay ? this.writer.queued(scene, id) : undefined;
       if (queued && queued.revision !== w.revision) continue;
+      // A confirmed result (ours) can arrive before the Scene update that carries it: never step back.
+      if ((known && known.rev > revision) || (existing?.state === "stored" && existing.item.revision > revision))
+        continue;
       if (
         existing?.state === "stored" &&
         existing.item.revision === w.revision &&
@@ -422,13 +565,24 @@ export class Session implements ToolHost, RenderHost {
       this.store.put(item, "stored");
       this.#clearPending(id);
     }
+    const clock = performance.now();
     for (const entry of [...this.store.values()]) {
       if (
         entry.state === "stored" &&
         !present.has(entry.item.id) &&
         !(relay && this.writer.queued(scene, entry.item.id))
-      )
+      ) {
+        if (!relay) {
+          // Restored and confirmed, but the Scene update has not reached us yet (unless a newer tombstone says otherwise).
+          const id = entry.item.id;
+          const tomb = readTomb(tombs[id]);
+          const known = this.#known.get(id);
+          const newerTomb = !!tomb && tomb.r > entry.item.revision;
+          if (!newerTomb && known && !known.gone && known.rev >= entry.item.revision)
+            if (clock - known.at < PENDING_TIMEOUT_MS) continue;
+        }
         this.store.remove(entry.item.id);
+      }
     }
   }
 
@@ -514,13 +668,28 @@ export class Session implements ToolHost, RenderHost {
       this.onRefresh?.();
     }
     this.history.prune(this.#executor);
+    for (const [id, k] of this.#known) if (now - k.at > KNOWN_MS) this.#known.delete(id);
+    for (const [id, k] of this.#tempTombs) if (now - k.at > LIMITS.maxLifetimeMs + KNOWN_MS) this.#tempTombs.delete(id);
+    for (const [id, k] of this.#uncertainOps) if (now - k.at > KNOWN_MS) this.#uncertainOps.delete(id);
+    for (const [id, at] of this.#placements)
+      if (now - at > LIMITS.maxLifetimeMs + KNOWN_MS) this.#placements.delete(id);
+    for (const [id, k] of this.#placementGrants)
+      if (now - k.at > LIMITS.maxLifetimeMs + KNOWN_MS) this.#placementGrants.delete(id);
+    for (const [id, k] of this.#waitingApplied) if (now - k.at > KNOWN_MS) this.#waitingApplied.delete(id);
   }
 
-  /** A user left: drop their live strokes. */
+  /** A user left: drop their live strokes; requests they were deciding can no longer be answered. */
   onUserGone(userId: string): void {
     for (const entry of [...this.store.values()]) {
       if (entry.state === "live" && entry.item.author === userId) this.store.remove(entry.item.id);
     }
+    for (const [opId, op] of [...this.#ops]) {
+      if (op.to !== userId) continue;
+      if (op.sent) this.#loseReceipt(opId);
+      else this.#settleOp(opId, { ok: false, revision: -1, reason: "unavailable" });
+    }
+    for (const [opId, op] of this.#layerRemovals)
+      if (op.to === userId) this.#finishLayerRemoval(opId, false, "unavailable");
     this.media.onUserGone(userId);
   }
 
@@ -882,6 +1051,11 @@ export class Session implements ToolHost, RenderHost {
    */
   #persist(item: ScribbleItem, fromLive: boolean): boolean {
     const scene = this.scene!;
+    if (item.lid && (!this.layers.has(item.lid) || (this.isRelay && this.writer.layerDeleting(scene, item.lid)))) {
+      this.notify("warn", "Notify.EditConflict");
+      if (fromLive) this.cancel(item.id);
+      return false;
+    }
     if (item.mode !== "map" || !this.can("permanent")) {
       this.notify("warn", "Notify.NoPermanentPermission");
       return this.#downgrade(item, fromLive);
@@ -1400,7 +1574,8 @@ export class Session implements ToolHost, RenderHost {
       if (x.draft) {
         if (this.textDraft) this.textDraft.item = x.originals[0]!.item;
       } else {
-        if (x.moved) for (const o of x.originals) if (this.store.has(o.item.id)) this.store.put(o.item, o.state);
+        // Only the preview goes away; whatever was confirmed meanwhile (even remotely) stays.
+        for (const o of x.originals) this.display.drop(o.item.id, x);
         this.onTransientChange?.(null);
       }
       this.changed();
@@ -1442,7 +1617,7 @@ export class Session implements ToolHost, RenderHost {
   selectedEntries(): Entry[] {
     const out: Entry[] = [];
     for (const id of [...this.selection]) {
-      const entry = this.store.get(id);
+      const entry = this.display.get(id);
       if (!entry || entry.item.kind === "laser" || !this.shows(entry.item)) {
         this.selection.delete(id);
         continue;
@@ -1481,7 +1656,7 @@ export class Session implements ToolHost, RenderHost {
     const onlyCur = mode === "map" && this.prefs.selectCurrentLayer;
     const curLid = this.editingMaskLid ?? this.drawingLayer().id;
     this.selection.clear();
-    for (const entry of this.store.values()) {
+    for (const entry of this.display.values()) {
       if (entry.item.mode !== mode || entry.item.kind === "laser" || !this.#modifiable(entry)) continue;
       if (onlyCur && this.layers.resolveItemLayer(entry.item).id !== curLid) continue;
       this.selection.add(entry.item.id);
@@ -1497,7 +1672,7 @@ export class Session implements ToolHost, RenderHost {
     if (!node || node.kind !== "layer") return 0;
     this.selection.clear();
     const includeMask = !!node.mask?.on && !!node.mask.link && this.can("layers");
-    for (const entry of this.store.values()) {
+    for (const entry of this.display.values()) {
       const it = entry.item;
       if (it.mode !== "map" || it.kind === "laser") continue;
       if (it.role === "mask") {
@@ -1674,7 +1849,7 @@ export class Session implements ToolHost, RenderHost {
       const node = this.layers.get(lid);
       if (!node?.mask?.on || !node.mask.link) continue;
       let allSelected = true;
-      for (const e of this.store.values()) {
+      for (const e of this.display.values()) {
         if (e.item.mode !== "map" || e.item.kind === "laser" || e.item.role === "mask") continue;
         if (this.layers.resolveItemLayer(e.item).id === lid && !selectedIds.has(e.item.id)) {
           allSelected = false;
@@ -1682,7 +1857,7 @@ export class Session implements ToolHost, RenderHost {
         }
       }
       if (!allSelected) continue;
-      for (const e of this.store.values()) {
+      for (const e of this.display.values()) {
         if (e.item.role === "mask" && e.item.lid === lid && !selectedIds.has(e.item.id) && this.#modifiable(e, true)) {
           extra.push(e);
         }
@@ -1718,7 +1893,7 @@ export class Session implements ToolHost, RenderHost {
   }
 
   #selectHit(s: ClientSample): Entry | null {
-    const list = this.store.ordered();
+    const list = this.display.ordered();
     const onlyCur = this.prefs.selectCurrentLayer;
     const curLid = this.editingMaskLid ?? this.drawingLayer().id;
     let hit: Entry | null = null;
@@ -1833,7 +2008,7 @@ export class Session implements ToolHost, RenderHost {
     if (r.op === "add" && mode && mode !== r.mode) this.selection.clear();
     const onlyCur = r.mode === "map" && this.prefs.selectCurrentLayer;
     const curLid = this.editingMaskLid ?? this.drawingLayer().id;
-    for (const entry of this.store.values()) {
+    for (const entry of this.display.values()) {
       const item = entry.item;
       if (item.mode !== r.mode || item.kind === "laser" || !this.space(item.mode) || !this.#modifiable(entry)) continue;
       if (onlyCur && this.layers.resolveItemLayer(item).id !== curLid) continue;
@@ -1868,7 +2043,7 @@ export class Session implements ToolHost, RenderHost {
       x.now = unchanged ? x.start : this.#textFrame(next);
       if (x.draft) {
         if (this.textDraft) this.textDraft.item = next;
-      } else if (this.store.has(original.id)) this.store.put(next, x.originals[0]!.state);
+      } else this.display.preview(original.id, next, x);
       this.changed();
       return;
     }
@@ -1903,20 +2078,26 @@ export class Session implements ToolHost, RenderHost {
     x.lastApply = now;
     this.#previewTransform(x.originals, result.m, changed, x.draft);
     if (x.originals.length === 1 && x.originals[0]!.item.kind === "text") {
-      const item = x.draft ? this.textDraft?.item : this.store.get(x.originals[0]!.item.id)?.item;
+      const item = x.draft ? this.textDraft?.item : this.display.get(x.originals[0]!.item.id)?.item;
       if (item) x.now = this.#textFrame(item);
     }
     this.changed();
   }
 
-  /** Show the selection transformed by `m` (reference space) without sending anything. */
-  #previewTransform(originals: readonly Entry[], m: Mat3, changed = true, draft = false): void {
+  /** Show the selection transformed by `m` (reference space) as a local preview; nothing is stored or sent. */
+  #previewTransform(
+    originals: readonly Entry[],
+    m: Mat3,
+    changed = true,
+    draft = false,
+    owner: unknown = this.#xform,
+  ): void {
     for (const o of originals) {
       if (!draft && !this.store.has(o.item.id)) continue;
       const item = changed ? transformItem(o.item, conjugate(m, this.#toRef(o.item))) : o.item;
       if (draft) {
         if (this.textDraft) this.textDraft.item = item;
-      } else this.store.put(item, o.state);
+      } else this.display.preview(o.item.id, item, owner);
     }
   }
 
@@ -1938,54 +2119,53 @@ export class Session implements ToolHost, RenderHost {
       this.changed();
       return;
     }
-    this.#commitTransform(x.originals, x.now);
+    this.#commitTransform(x.originals, x.now, x);
     this.onTransientChange?.(null);
   }
 
   /**
-   * Send the previewed (already stored locally) transform of `originals`:
-   * items that may no longer be modified or would leave the scene's extent
-   * are restored; the rest become one undoable update.
+   * Submit the previewed transform of `originals`, based on the revisions at gesture start. Items that may no
+   * longer be modified or would leave the scene's extent drop their preview; each arbiter accepts or refuses
+   * the rest per item, and only accepted items become the undoable update.
    */
-  #commitTransform(originals: readonly Entry[], frame: FrameState): void {
+  #commitTransform(originals: readonly Entry[], frame: FrameState, owner: unknown): void {
     const scene = this.scene;
     if (!scene) return;
-    const before: ScribbleItem[] = [];
-    const after: ScribbleItem[] = [];
+    const changes: EditChange[] = [];
     let rejected = false;
     for (const o of originals) {
-      const cur = this.store.get(o.item.id);
-      if (!cur || cur.item === o.item) continue;
+      const cur = this.display.get(o.item.id);
+      if (!cur || cur.item === o.item || this.display.owner(o.item.id) !== owner) continue;
       const candidate = cur.item;
       const ctx = this.#ctx(scene, o.item.author, o.item.expiresAt === null);
+      const base = this.store.get(o.item.id);
       const item =
-        this.#modifiable(cur, cur.item.role === "mask") &&
+        base &&
+        this.#modifiable(base, base.item.role === "mask") &&
         inExtent(candidate.points, candidate.mode, ctx) &&
         (candidate.erase ?? []).every((mask) => inExtent(mask.points, candidate.mode, ctx))
           ? sanitizeItem(toWire(candidate), { ...ctx, allowExpired: true })
           : null;
       if (!item) {
-        this.store.put(o.item, cur.state);
+        this.display.drop(o.item.id, owner);
         rejected = true;
         continue;
       }
-      before.push(o.item);
-      after.push(item);
+      changes.push({ before: o.item, after: item });
     }
-    const refused = after.length ? this.#replaceItemsDetailed(after) : new Set<string>();
-    if (refused.size) {
-      for (const o of originals)
-        if (refused.has(o.item.id)) this.store.put(o.item, this.store.get(o.item.id)?.state ?? o.state);
-    }
-    const kept = after.filter((i) => !refused.has(i.id));
-    if (kept.length)
-      this.history.record({ type: "update", before: before.filter((i) => !refused.has(i.id)), after: kept });
-    if (rejected || refused.size) this.notify("warn", "Notify.TransformPartial");
-    const entries = this.selectedEntries();
-    this.#frame =
-      entries.length && !rejected && !refused.size
-        ? { key: this.#selectionKey(entries), quad: frame.quad, pivot: frame.pivot }
-        : null;
+    if (rejected) this.notify("warn", "Notify.TransformPartial");
+    this.#frame = null;
+    this.#edit(changes, {
+      owner,
+      done: (accepted, failed) => {
+        const entries = this.selectedEntries();
+        this.#frame =
+          entries.length && !rejected && !failed && accepted.length
+            ? { key: this.#selectionKey(entries), quad: frame.quad, pivot: frame.pivot }
+            : null;
+        this.changed();
+      },
+    });
     this.changed();
   }
 
@@ -1996,8 +2176,9 @@ export class Session implements ToolHost, RenderHost {
     if (!frame || !frame.entries.every((e) => this.#modifiable(e, e.item.role === "mask"))) return false;
     const entries = this.#withLinkedMasks(frame.entries);
     if (entries.some((e) => e.item.kind === "text") && !supportsTextTransform(m)) return false;
-    this.#previewTransform(entries, m);
-    this.#commitTransform(entries, transformFrame(frame, m));
+    const owner = {};
+    this.#previewTransform(entries, m, true, false, owner);
+    this.#commitTransform(entries, transformFrame(frame, m), owner);
     return true;
   }
 
@@ -2020,11 +2201,9 @@ export class Session implements ToolHost, RenderHost {
   deleteSelected(): boolean {
     const entries = this.selectedEntries().filter((e) => this.#modifiable(e));
     if (!entries.length) return false;
-    const items = entries.map((e) => e.item);
     this.selection.clear();
     this.#frame = null;
-    this.#removeItems(items);
-    this.history.record({ type: "delete", items });
+    this.#edit(entries.map((e) => ({ before: e.item, after: null })));
     this.changed();
     return true;
   }
@@ -2055,14 +2234,13 @@ export class Session implements ToolHost, RenderHost {
   recolorSelected(color: string): boolean {
     const entries = this.selectedEntries().filter((e) => e.item.color !== color && this.#modifiable(e));
     if (!entries.length) return false;
-    const before = entries.map((e) => e.item);
-    const after = before.map((item) => ({ ...item, color, revision: item.revision + 1 }));
-    const refused = this.#replaceItemsDetailed(after);
-    const kept = after.filter((i) => !refused.has(i.id));
-    if (kept.length)
-      this.history.record({ type: "update", before: before.filter((i) => !refused.has(i.id)), after: kept });
+    let accepted: boolean | null = null;
+    this.#edit(
+      entries.map((e) => ({ before: e.item, after: { ...e.item, color } })),
+      { done: (list) => (accepted = list.length > 0) },
+    );
     this.changed();
-    return kept.length > 0;
+    return accepted ?? true;
   }
 
   /** A draft participates in the same frame/gesture pipeline without entering the store. */
@@ -2101,7 +2279,7 @@ export class Session implements ToolHost, RenderHost {
         ? Math.max(1, Math.min(req.target.mode === "screen" ? 4000 : 100_000, textWidth))
         : undefined;
     if (req.original) {
-      const entry = this.store.get(req.original.id);
+      const entry = this.display.get(req.original.id);
       if (
         !entry ||
         !this.#modifiable(entry) ||
@@ -2124,12 +2302,17 @@ export class Session implements ToolHost, RenderHost {
         this.notify("warn", "Notify.NoGM");
         return false;
       }
+      // The draft is based on the version the editor opened; the arbiter refuses it if that is no longer current.
+      let result: boolean | null = null;
+      const done = (accepted: ItemChange[], _failed: number, uncertain: boolean) => {
+        result = accepted.length > 0;
+        if (!result) this.notify("warn", uncertain ? "Notify.EditUnconfirmed" : "Text.Conflict");
+      };
       if (!clean.trim()) {
-        this.#removeItems([before]);
-        this.history.record({ type: "delete", items: [before] });
+        this.#edit([{ before, after: null }], { done, notify: false });
         this.selectedId = null;
       } else {
-        const candidate = { ...before, text: clean, revision: before.revision + 1 };
+        const candidate = { ...before, text: clean };
         if (geometry) {
           candidate.points = geometry.points;
           candidate.size = geometry.size;
@@ -2148,11 +2331,10 @@ export class Session implements ToolHost, RenderHost {
           this.notify("warn", "Notify.TransformPartial");
           return false;
         }
-        if (!this.#replaceItems([after])) return false;
-        this.history.record({ type: "update", before: [before], after: [after] });
+        this.#edit([{ before, after }], { done, notify: false });
       }
       this.changed();
-      return true;
+      return result ?? true;
     }
     if (!clean.trim()) return true;
     if (!this.can(req.target.mode)) {
@@ -2193,11 +2375,13 @@ export class Session implements ToolHost, RenderHost {
 
   editText(id: string | null = this.selectedId): boolean {
     if (!id) return false;
-    const entry = this.store.get(id);
+    const entry = this.display.get(id);
     if (!entry || entry.item.kind !== "text" || !this.#modifiable(entry)) return false;
     const item = entry.item;
     const space = this.space(item.mode);
     if (!space || !this.onTextRequest) return false;
+    // Edit what is confirmed, never a pending preview of it.
+    if (this.display.previewing(id)) return false;
     this.cancelGesture();
     this.selectedId = id;
     const point = { x: item.points[0]!, y: item.points[1]! };
@@ -2246,7 +2430,9 @@ export class Session implements ToolHost, RenderHost {
     const partial = this.prefs.eraser === "partial";
     const state = {
       partial,
-      deleted: [] as ScribbleItem[],
+      deleted: [] as ItemChange[],
+      waiting: 0,
+      ended: false,
       before: new Map<string, Entry>(),
       lastPreview: 0,
       limited: false,
@@ -2267,7 +2453,7 @@ export class Session implements ToolHost, RenderHost {
     const th = settings.thresholds();
     const onlyCur = target.mode === "map" && this.prefs.selectCurrentLayer;
     const curLid = this.editingMaskLid ?? this.drawingLayer().id;
-    for (const entry of this.store.values()) {
+    for (const entry of this.display.values()) {
       const item = entry.item;
       if (item.mode !== target.mode || item.kind === "laser") continue;
       if (entry.state === "live" || entry.state === "pending") continue;
@@ -2312,11 +2498,23 @@ export class Session implements ToolHost, RenderHost {
         }
       }
       if (hits.length) {
-        e.deleted.push(...hits.map((h) => h.item));
-        this.#removeItems(hits.map((h) => h.item));
+        // Hidden at once; each deletion is confirmed (or refused and shown again) by its arbiter.
+        e.waiting++;
+        this.#edit(
+          hits.map((h) => ({ before: h.item, after: null })),
+          {
+            record: false,
+            done: (accepted) => {
+              e.deleted.push(...accepted);
+              e.waiting--;
+              this.#recordErased(e);
+            },
+          },
+        );
       }
-      if (final && e.deleted.length) {
-        this.history.record({ type: "delete", items: e.deleted });
+      if (final) {
+        e.ended = true;
+        this.#recordErased(e);
         this.changed();
       }
       return;
@@ -2359,128 +2557,600 @@ export class Session implements ToolHost, RenderHost {
       });
     }
     if (!final) {
-      for (const item of after) {
-        const state = this.store.get(item.id)?.state;
-        if (state) this.store.put(item, state);
-      }
+      for (const item of after) this.display.preview(item.id, item, e);
       return;
     }
     if (e.limited) this.notify("info", "Notify.MaskLimit");
     if (!after.length) return;
-    const before = [...e.before.values()].filter((x) => after.some((a) => a.id === x.item.id)).map((x) => x.item);
-    this.#replaceItems(after);
-    this.history.record({ type: "update", before, after });
+    // Based on the versions seen when the eraser first touched each item.
+    this.#edit(
+      after.map((item) => ({ before: e.before.get(item.id)!.item, after: item })),
+      { owner: e },
+    );
     this.changed();
+  }
+
+  /** The whole-item eraser records one undo step once the gesture ended and every deletion was answered. */
+  #recordErased(e: { deleted: ItemChange[]; waiting: number; ended: boolean }): void {
+    if (!e.ended || e.waiting > 0 || !e.deleted.length) return;
+    this.history.record({ type: "items", changes: e.deleted.splice(0) });
   }
 
   #eraseCancel(): void {
     const e = this.#eraser;
     if (!e) return;
     if (e.partial) {
-      for (const entry of e.before.values()) if (this.store.has(entry.item.id)) this.store.put(entry.item, entry.state);
-    } else if (e.deleted.length) this.history.record({ type: "delete", items: e.deleted });
+      // Drop the previews only: the gesture-start snapshot is never written back.
+      for (const id of e.before.keys()) this.display.drop(id, e);
+    } else {
+      e.ended = true;
+      this.#recordErased(e);
+    }
   }
 
   /* -------------------------------------------- */
-  /*  Item operations (local + network)           */
+  /*  Item operations: one conditional-write path */
   /* -------------------------------------------- */
 
-  /** Remove items everywhere (temporary: peers; stored: via the GM). */
-  #removeItems(items: ScribbleItem[]): void {
-    if (!this.scene || !items.length) return;
-    const ids: string[] = [];
-    const stored: string[] = [];
-    for (const item of items) {
-      const entry = this.store.get(item.id);
-      if (entry?.state === "stored" || entry?.state === "pending" || (!entry && item.expiresAt === null))
-        stored.push(item.id);
-      if (entry) this.store.remove(item.id);
-      this.#clearPending(item.id);
-      ids.push(item.id);
-    }
-    for (let i = 0; i < ids.length; i += 200) this.net.send({ t: "d", ids: ids.slice(i, i + 200) });
-    if (stored.length && this.isRelay) this.writer.delete(this.scene, stored);
-  }
-
-  /** Replace items everywhere (erase masks, transforms, undo/redo of an update). */
-  #replaceItems(items: ScribbleItem[]): boolean {
-    return this.scene ? this.#replaceItemsDetailed(items).size === 0 : false;
-  }
-
-  /** {@link #replaceItems}, returning the ids the GM's writer refused (budget). */
-  #replaceItemsDetailed(items: ScribbleItem[]): Set<string> {
-    const refused = new Set<string>();
-    if (!this.scene) {
-      for (const item of items) refused.add(item.id);
-      return refused;
-    }
-    const outgoing: WireItem[] = [];
-    for (const item of items) {
-      const entry = this.store.get(item.id);
-      if (item.expiresAt === null) {
-        if (this.isRelay) {
-          const refusal = this.writer.write(this.scene, item);
-          if (refusal) {
-            refused.add(item.id);
-            this.notify("warn", "Notify.Budget");
-            if (entry) this.store.put(entry.item, entry.state);
-            continue;
-          }
-        } else outgoing.push(toWire(item));
-        // Optimistic local display until the Scene update confirms it.
-        this.store.put(item, "stored");
-      } else {
-        this.store.put(item, entry?.state === "live" ? "live" : "temp");
-        outgoing.push(toWire(item));
-      }
-    }
-    this.#sendUpdates(outgoing);
-    return refused;
-  }
-
-  /** One `u` per item for small changes; `U` batches (bounded in count and size) for selections. */
-  #sendUpdates(wires: WireItem[]): void {
-    if (wires.length === 1) {
-      this.net.send({ t: "u", item: wires[0]! });
+  /**
+   * Edit existing items (move, transform, recolour, partial erase, text, layer move, delete). Every change is
+   * previewed at once, then decided by its arbiter against the revision the user saw. Accepted changes become
+   * one undo step (unless `record` is false); a refused change only drops its preview, so the latest content
+   * shows again.
+   */
+  #edit(
+    changes: EditChange[],
+    opts: {
+      owner?: unknown;
+      record?: boolean;
+      chain?: boolean;
+      notify?: boolean;
+      done?: (accepted: ItemChange[], failed: number, uncertain: boolean) => void;
+    } = {},
+  ): void {
+    if (!changes.length) {
+      opts.done?.([], 0, false);
       return;
     }
-    let batch: WireItem[] = [];
-    let chars = 0;
-    const flush = () => {
-      if (batch.length === 1) this.net.send({ t: "u", item: batch[0]! });
-      else if (batch.length) this.net.send({ t: "U", items: batch });
-      batch = [];
-      chars = 0;
-    };
-    for (const wire of wires) {
-      const size = JSON.stringify(wire).length;
-      if (batch.length && (batch.length >= MAX_UPDATE_BATCH || chars + size > UPDATE_CHUNK_CHARS)) flush();
-      batch.push(wire);
-      chars += size;
-    }
-    flush();
+    const reqs: OpRequest[] = changes.map(({ before, after }) => ({
+      opId: randomId(16),
+      id: before.id,
+      kind: after ? "update" : "delete",
+      base: before.revision,
+      item: after ?? before,
+      chain: opts.chain !== false,
+    }));
+    // A preview keeps the revision it is based on, so later edits of it can prove they build on it.
+    for (const req of reqs)
+      this.display.preview(req.id, req.kind === "delete" ? null : { ...req.item, revision: req.base }, req.opId);
+    const acceptedChange = (change: EditChange, base: number, revision: number): ItemChange => ({
+      id: change.before.id,
+      before: change.before,
+      after: change.after ? { ...change.after, revision } : null,
+      beforeRev: base,
+      afterRev: revision,
+    });
+    this.#submit(
+      reqs,
+      (out) => {
+        const accepted: ItemChange[] = [];
+        let failed = 0;
+        let uncertain = false;
+        for (const [i, { before, after }] of changes.entries()) {
+          const o = out.get(reqs[i]!.opId)!;
+          if (!o.ok) {
+            failed++;
+            uncertain ||= !!o.uncertain;
+            continue;
+          }
+          accepted.push(acceptedChange({ before, after }, o.base, o.revision));
+        }
+        if (opts.notify !== false) this.#notifyFailures(out.values());
+        if (accepted.length && opts.record !== false) this.history.record({ type: "items", changes: accepted });
+        opts.done?.(accepted, failed, uncertain);
+        this.changed();
+      },
+      (req, revision) => {
+        const change = changes[reqs.findIndex((r) => r.opId === req.opId)];
+        if (change) this.history.record({ type: "items", changes: [acceptedChange(change, req.base, revision)] });
+      },
+    );
   }
 
-  /** Re-create items with their original ids (undo of delete, redo of create). */
-  #restoreItems(items: ScribbleItem[]): void {
-    for (const item of items) {
-      if (this.store.has(item.id)) continue;
-      if (item.expiresAt === null) this.#persist(item, false);
-      else {
-        this.store.put(item, "temp");
-        this.net.send({ t: "e", item: toWire(item) });
+  #notifyFailures(outcomes: Iterable<OpOutcome>): void {
+    for (const o of outcomes) {
+      if (o.ok) continue;
+      if (o.uncertain) {
+        this.notify("warn", "Notify.EditUnconfirmed");
+        continue;
       }
+      const key = {
+        conflict: "Notify.EditConflict",
+        missing: "Notify.EditConflict",
+        permission: "Notify.EditRefused",
+        invalid: "Notify.EditRefused",
+        budget: "Notify.Budget",
+        count: "Notify.TooMany",
+        unavailable: "Notify.EditUnavailable",
+        failed: "Notify.SaveFailed",
+      }[o.reason ?? "failed"];
+      this.notify("warn", key);
+    }
+  }
+
+  /**
+   * Send requests to their arbiters. A request on an item that still has an own request in flight waits for
+   * it: when it was built on that request's preview (same base) and the request is accepted, it continues from
+   * the confirmed revision — this client's own chain; otherwise it fails as a conflict. `done` gets every
+   * outcome by op id (synchronously when every arbiter is this client and answers at once).
+   */
+  #submit(reqs: OpRequest[], done: (out: Map<string, OpOutcome>) => void, onLate?: PendingOp["onLate"]): void {
+    const out = new Map<string, OpOutcome>();
+    let left = reqs.length;
+    if (!left) return done(out);
+    const ready: [OpRequest, (o: OpOutcome) => void][] = [];
+    for (const req of reqs) {
+      const prev = this.#inflight.get(req.id);
+      const flight = { opId: req.opId, base: req.base, waiters: [] as ((o: OpOutcome) => void)[] };
+      this.#inflight.set(req.id, flight);
+      const finish = (o: OpOutcome) => {
+        if (this.#inflight.get(req.id) === flight) this.#inflight.delete(req.id);
+        out.set(req.opId, o);
+        if (--left === 0) done(out);
+        for (const waiter of flight.waiters) waiter(o);
+        this.#flushIdle();
+      };
+      if (!prev) {
+        ready.push([req, finish]);
+        continue;
+      }
+      prev.waiters.push((o) => {
+        if (req.chain && o.ok && req.base === prev.base)
+          this.#dispatch([[{ ...req, base: o.revision }, finish]], onLate);
+        else {
+          this.display.drop(req.id, req.opId);
+          finish({ ok: false, revision: o.revision, base: req.base, reason: "conflict" });
+        }
+      });
+    }
+    this.#dispatch(ready, onLate);
+  }
+
+  /** Run `fn` once none of this client's requests is waiting for an answer. */
+  #whenIdle(fn: () => void): void {
+    if (!this.#inflight.size && !this.#layerRemovals.size) fn();
+    else this.#idle.push(fn);
+  }
+
+  #flushIdle(): void {
+    if (!this.#inflight.size && !this.#layerRemovals.size) for (const fn of this.#idle.splice(0)) this.#whenIdle(fn);
+  }
+
+  /** Who decides about an item: the active GM for permanent items, the author for temporary ones. */
+  #arbiterOf(item: ScribbleItem): string | null {
+    if (item.expiresAt === null) return activeGM()?.id ?? null;
+    if (item.author === game.user.id) return item.author;
+    // Nobody else may decide in the author's place: their own client holds the authoritative copy.
+    return game.users.get(item.author)?.active ? item.author : null;
+  }
+
+  #dispatch(list: [OpRequest, (o: OpOutcome) => void][], onLate?: PendingOp["onLate"]): void {
+    const scene = this.scene;
+    const groups = new Map<string, WriteOp[]>();
+    for (const [req, finish] of list) {
+      const to = scene ? this.#arbiterOf(req.item) : null;
+      if (!scene || !to) {
+        this.display.drop(req.id, req.opId);
+        finish({ ok: false, revision: -1, base: req.base, reason: scene ? "unavailable" : "failed" });
+        continue;
+      }
+      this.#ops.set(req.opId, { req, to, settle: finish, onLate });
+      const op: WriteOp = { opId: req.opId, id: req.id, baseRevision: req.base, kind: req.kind };
+      if (req.kind !== "delete") op.payload = toWire(req.item);
+      const group = groups.get(to);
+      if (group) group.push(op);
+      else groups.set(to, [op]);
+    }
+    if (!scene) return;
+    for (const [to, ops] of groups) {
+      for (const chunk of chunked(ops, (op) => (op.payload ? JSON.stringify(op.payload).length : 0) + 80)) {
+        const local = to === game.user.id;
+        const sender = game.user;
+        let retried = false;
+        const pending = () => chunk.filter((op) => this.#ops.has(op.opId));
+        const retry = () => {
+          if (retried) return;
+          retried = true;
+          const still = pending();
+          if (local) this.#arbitrate(scene, sender, still, (results) => this.#onResults(results, to));
+          else this.net.send({ t: "w", to, ops: still }, scene.id, undefined, () => pending().length > 0);
+        };
+        const onSent = () => {
+          for (const { opId } of chunk) {
+            const p = this.#ops.get(opId);
+            if (!p) continue;
+            p.sent = true;
+            p.timer = setTimeout(() => {
+              p.timer = setTimeout(() => this.#loseReceipt(opId), PENDING_TIMEOUT_MS);
+              retry();
+            }, PENDING_TIMEOUT_MS);
+          }
+        };
+        if (local) {
+          onSent();
+          this.#arbitrate(scene, sender, chunk, (results) => this.#onResults(results, to));
+        } else if (!this.net.send({ t: "w", to, ops: chunk }, scene.id, onSent, () => pending().length > 0)) {
+          for (const op of chunk)
+            this.#settleOp(op.opId, { ok: false, revision: -1, base: op.baseRevision, reason: "failed" });
+        }
+      }
+    }
+  }
+
+  /** Answers from an arbiter; only the user a request was sent to may answer it, once. */
+  #onResults(results: readonly OpResult[], from: string): void {
+    const placements: WirePlacement[] = [];
+    for (const r of results) {
+      const p = this.#ops.get(r.opId) ?? this.#uncertainOps.get(r.opId)?.op;
+      if (r.ok && p?.to === from && p.req.id === r.id) this.#recordPlacement(p.req, r.revision, placements);
+    }
+    // A receiver needs this proof before any dependent `Ld` sent by a settlement callback.
+    for (const chunk of chunked(placements, () => 120)) this.net.send({ t: "g", placements: chunk });
+    for (const r of results) {
+      const layer = this.#layerRemovals.get(r.opId);
+      if (layer && layer.to === from && layer.ids[0] === r.id) {
+        this.#finishLayerRemoval(r.opId, r.ok, r.reason);
+        continue;
+      }
+      const p = this.#ops.get(r.opId);
+      if (p && p.to === from && p.req.id === r.id) {
+        this.#settleOp(r.opId, { ok: r.ok, revision: r.revision, reason: r.reason });
+        continue;
+      }
+      const late = this.#uncertainOps.get(r.opId)?.op;
+      if (!late || late.to !== from || late.req.id !== r.id) continue;
+      this.#uncertainOps.delete(r.opId);
+      if (r.ok) {
+        this.#confirm(late.req, r.revision);
+        late.onLate?.(late.req, r.revision);
+        this.changed();
+      } else this.#notifyFailures([{ ok: false, revision: r.revision, base: late.req.base, reason: r.reason }]);
+    }
+  }
+
+  #loseReceipt(opId: string): void {
+    const op = this.#ops.get(opId);
+    if (!op) return;
+    this.#uncertainOps.set(opId, { op, at: performance.now() });
+    if (this.#uncertainOps.size > KNOWN_MAX) this.#uncertainOps.delete(this.#uncertainOps.keys().next().value!);
+    this.#settleOp(opId, { ok: false, revision: -1, uncertain: true });
+  }
+
+  #settleOp(opId: string, o: Omit<OpOutcome, "base"> & { base?: number }): void {
+    const p = this.#ops.get(opId);
+    if (!p) return;
+    this.#ops.delete(opId);
+    clearTimeout(p.timer);
+    const outcome: OpOutcome = { ...o, base: p.req.base };
+    if (outcome.ok) this.#confirm(p.req, outcome.revision);
+    this.display.drop(p.req.id, opId);
+    p.settle(outcome);
+  }
+
+  /** Apply an accepted result locally (it may arrive before the Scene update or `a` that carries it). */
+  #confirm(req: OpRequest, revision: number): void {
+    const scene = this.scene;
+    if (!scene || req.item.scene !== scene.id) return;
+    const entry = this.store.get(req.id);
+    if (entry && entry.item.revision >= revision) return;
+    const gone = req.kind === "delete";
+    const known = this.#known.get(req.id);
+    const tomb =
+      req.item.expiresAt === null
+        ? readTomb(rawTombs(scene)[req.id])?.r
+        : this.#tempTombs.get(this.#tempKey(req.item.author, req.id))?.rev;
+    if (known && (known.rev > revision || (known.rev === revision && known.gone && !gone))) return;
+    if (tomb !== undefined && (tomb > revision || (tomb === revision && !gone))) return;
+    this.#remember(req.id, revision, gone);
+    if (gone) {
+      if (req.item.expiresAt !== null) this.#rememberTempTomb(req.item.author, req.id, revision);
+      if (entry) this.store.remove(req.id);
+      this.#clearPending(req.id);
+      return;
+    }
+    this.store.put({ ...req.item, revision }, req.item.expiresAt === null ? "stored" : "temp");
+  }
+
+  #remember(id: string, rev: number, gone: boolean): void {
+    const known = this.#known.get(id);
+    if (known && (known.rev > rev || (known.rev === rev && known.gone && !gone))) return;
+    this.#known.delete(id);
+    this.#known.set(id, { rev, gone, at: performance.now() });
+    if (this.#known.size > KNOWN_MAX) this.#known.delete(this.#known.keys().next().value!);
+  }
+
+  /* -------------------------------------------- */
+  /*  Arbitration                                 */
+  /* -------------------------------------------- */
+
+  /**
+   * Decide requests for items this client is the arbiter of (permanent items as the active GM, its own
+   * temporary items as their author). The sender is the authenticated user; permissions, ownership, layer
+   * locks and budgets are checked again here, and every accepted change gets the next revision. Permanent
+   * results are sent only after the Scene write succeeded; temporary ones are published with `a` at once.
+   */
+  #arbitrate(scene: FoundryScene, sender: FoundryUser, ops: readonly WriteOp[], reply: (r: OpResult[]) => void): void {
+    const results: OpResult[] = [];
+    const applied: WireItem[] = [];
+    const gone: WireTomb[] = [];
+    let waiting = 0;
+    let replied = false;
+    const answer = () => {
+      if (replied || waiting > 0) return;
+      replied = true;
+      if (results.length) reply(results);
+    };
+    for (const op of ops) {
+      const key = this.#opKey(scene, sender, op.opId);
+      const seen = this.#seenOps.get(key);
+      if (seen) {
+        results.push(seen);
+        continue;
+      }
+      if (seen === null) continue; // a duplicate of a request still being written
+      const result = this.#decide(scene, sender, op, applied, gone, (late) => {
+        this.#rememberResult(key, late);
+        results.push(late);
+        waiting--;
+        answer();
+      });
+      if (result) {
+        this.#rememberResult(key, result);
+        results.push(result);
+      } else {
+        waiting++;
+        this.#seenOps.set(key, null);
+      }
+    }
+    this.#publish(scene, applied, gone);
+    answer();
+  }
+
+  #opKey(scene: FoundryScene, sender: FoundryUser, opId: string): string {
+    return `${scene.id}:${sender.id}:${opId}`;
+  }
+
+  #rememberResult(key: string, result: OpResult): void {
+    this.#seenOps.delete(key);
+    this.#seenOps.set(key, result);
+    if (this.#seenOps.size > SEEN_OPS) {
+      for (const [old, answer] of this.#seenOps) {
+        if (this.#seenOps.size <= SEEN_OPS) break;
+        if (answer !== null) this.#seenOps.delete(old);
+      }
+    }
+  }
+
+  /** Decide one request; null when the answer waits for the Scene write (`later` then gets it). */
+  #decide(
+    scene: FoundryScene,
+    sender: FoundryUser,
+    op: WriteOp,
+    applied: WireItem[],
+    gone: WireTomb[],
+    later: (r: OpResult) => void,
+  ): OpResult | null {
+    const fail = (reason: OpFailure, revision = -1): OpResult => ({
+      opId: op.opId,
+      id: op.id,
+      ok: false,
+      revision,
+      reason,
+    });
+    const ok = (revision: number): OpResult => ({ opId: op.opId, id: op.id, ok: true, revision });
+    const now = this.now();
+    const relay = this.isRelay;
+    const raw = relay ? this.writer.currentItem(scene, op.id) : undefined;
+    const tomb = relay ? this.writer.currentTomb(scene, op.id) : null;
+
+    if (raw || tomb) {
+      // Permanent: decided against the newest state, including queued and in-flight Scene writes.
+      const cur = raw ? readStored(scene, op.id, raw, now) : null;
+      if (op.kind === "restore") {
+        if (cur) return fail("conflict", cur.revision);
+        if (!tomb) return fail("missing");
+        if (tomb.r !== op.baseRevision) return fail("conflict", tomb.r);
+        const item = this.#candidate(scene, sender, op, null, tomb.a);
+        if (typeof item === "string") return item === "missing" ? fail(item, tomb.r) : fail(item);
+        if (item.expiresAt !== null || item.mode !== "map" || item.kind === "laser") return fail("invalid");
+        item.revision = tomb.r + 1;
+        const refusal = this.writer.write(scene, item, (written) =>
+          later(written ? ok(item.revision) : fail("failed")),
+        );
+        return refusal ? fail(refusal) : null;
+      }
+      if (!cur) return tomb ? fail("conflict", tomb.r) : fail("missing");
+      if (cur.revision !== op.baseRevision) return fail("conflict", cur.revision);
+      if (op.kind === "delete") {
+        const refusal = this.#mayChange(scene, sender, cur);
+        if (refusal) return fail(refusal);
+        const revs = this.writer.delete(scene, [op.id], (written) =>
+          later(written ? ok(revs.get(op.id) ?? cur.revision + 1) : fail("failed")),
+        );
+        return null;
+      }
+      const item = this.#candidate(scene, sender, op, cur, cur.author);
+      if (typeof item === "string") return fail(item);
+      item.revision = cur.revision + 1;
+      const refusal = this.writer.write(scene, item, (written) => later(written ? ok(item.revision) : fail("failed")));
+      return refusal ? fail(refusal) : null;
+    }
+
+    // Temporary: only its author's client holds the authoritative copy.
+    const here = this.scene?.id === scene.id;
+    const entry = here ? this.store.get(op.id) : undefined;
+    const mine = entry && entry.item.author === game.user.id && entry.item.expiresAt !== null;
+    const own = here ? this.#ownTombs.get(op.id) : undefined;
+    if (!mine && own === undefined) return fail(entry ? "unavailable" : "missing");
+    const cur = mine && entry.state !== "live" ? entry.item : null;
+    if (mine && !cur) return fail("conflict", entry.item.revision);
+    if (op.kind === "restore") {
+      if (cur) return fail("conflict", cur.revision);
+      if (own === undefined) return fail("missing");
+      if (own !== op.baseRevision) return fail("conflict", own);
+      const item = this.#candidate(scene, sender, op, null, game.user.id);
+      if (typeof item === "string") return fail(item, own);
+      if (item.expiresAt === null || now >= goneAt(item)) return fail("missing", own);
+      item.revision = own + 1;
+      this.#ownTombs.delete(op.id);
+      this.store.put(item, "temp");
+      this.#remember(op.id, item.revision, false);
+      applied.push(toWire(item));
+      return ok(item.revision);
+    }
+    if (!cur) return fail("conflict", own ?? -1);
+    if (cur.revision !== op.baseRevision) return fail("conflict", cur.revision);
+    if (now >= goneAt(cur)) return fail("missing");
+    if (op.kind === "delete") {
+      const refusal = this.#mayChange(scene, sender, cur);
+      if (refusal) return fail(refusal);
+      const revision = cur.revision + 1;
+      this.store.remove(op.id);
+      this.#clearPending(op.id);
+      this.#ownTombs.set(op.id, revision);
+      if (this.#ownTombs.size > OWN_TOMBS) this.#ownTombs.delete(this.#ownTombs.keys().next().value!);
+      this.#rememberTempTomb(cur.author, op.id, revision);
+      this.#remember(op.id, revision, true);
+      gone.push([op.id, revision]);
+      return ok(revision);
+    }
+    const item = this.#candidate(scene, sender, op, cur, cur.author);
+    if (typeof item === "string") return fail(item);
+    item.revision = cur.revision + 1;
+    this.store.put(item, "temp");
+    this.#remember(op.id, item.revision, false);
+    applied.push(toWire(item));
+    return ok(item.revision);
+  }
+
+  /** May the sender change (or delete) this item where it is now? */
+  #mayChange(scene: FoundryScene, sender: FoundryUser, cur: ScribbleItem): OpFailure | null {
+    const th = settings.thresholds();
+    if (!mayModify(sender.id, sender.role, cur.author, th)) return "permission";
+    if (!allowed(sender.role, cur.mode, th) && !allowed(sender.role, "manage", th)) return "permission";
+    if (cur.mode === "map" && cur.kind !== "laser" && !this.#mayWriteItemLayer(this.#treeFor(scene), cur, sender))
+      return "permission";
+    return null;
+  }
+
+  /**
+   * Validate a replacement (`cur` given) or a restore (`cur` null, `author` from the tombstone). Identity and
+   * lifetime come from the arbiter's copy, never from the payload.
+   */
+  #candidate(
+    scene: FoundryScene,
+    sender: FoundryUser,
+    op: WriteOp,
+    cur: ScribbleItem | null,
+    author: string,
+  ): ScribbleItem | OpFailure {
+    const wire = op.payload;
+    if (!wire) return "invalid";
+    const th = settings.thresholds();
+    if (cur) {
+      const refusal = this.#mayChange(scene, sender, cur);
+      if (refusal) return refusal;
+      if ((wire.expiresAt === null) !== (cur.expiresAt === null)) return "invalid";
+    } else if (!mayModify(sender.id, sender.role, author, th)) return "permission";
+    const permanent = cur ? cur.expiresAt === null : wire.expiresAt === null;
+    const item = sanitizeItem(
+      cur ? { ...wire, createdAt: cur.createdAt, expiresAt: cur.expiresAt, fadeDuration: cur.fadeDuration } : wire,
+      { ...this.#ctx(scene, author, permanent), allowExpired: true },
+    );
+    if (!item || item.id !== op.id) return "invalid";
+    if (cur && (item.mode !== cur.mode || item.kind !== cur.kind)) return "invalid";
+    if (!allowed(sender.role, item.mode, th) && !allowed(sender.role, "manage", th)) return "permission";
+    if (item.mode === "map" && item.kind !== "laser") {
+      const tree = this.#treeFor(scene);
+      if (item.lid && (!tree.has(item.lid) || (permanent && this.writer.layerDeleting(scene, item.lid))))
+        return "conflict";
+      if (!this.#mayWriteItemLayer(tree, item, sender)) return "permission";
+    }
+    return item;
+  }
+
+  /** Publish this author's accepted temporary versions and tombstones. */
+  #publish(scene: FoundryScene, items: WireItem[], gone: WireTomb[]): void {
+    if (!items.length && !gone.length) return;
+    const entries: (WireItem | WireTomb)[] = [...gone, ...items];
+    for (const chunk of chunked(entries, (e) => (Array.isArray(e) ? 40 : JSON.stringify(e).length))) {
+      this.net.send(
+        {
+          t: "a",
+          items: chunk.filter((e): e is WireItem => !Array.isArray(e)),
+          gone: chunk.filter((e): e is WireTomb => Array.isArray(e)),
+        },
+        scene.id,
+      );
     }
   }
 
   readonly #executor: HistoryExecutor = {
-    restore: (items) => this.#restoreItems(items),
-    remove: (items) => this.#removeItems(items),
-    replace: (items) => this.#replaceItems(items),
+    items: (changes, undo, done) => {
+      const reqs: OpRequest[] = [];
+      const contents = new Map(changes.map((change) => [change.id, change]));
+      for (const c of changes) {
+        const target = undo ? c.before : c.after;
+        const source = undo ? c.after : c.before;
+        const kind: OpKind = !target ? "delete" : !source ? "restore" : "update";
+        const req: OpRequest = {
+          opId: randomId(16),
+          id: c.id,
+          kind,
+          base: undo ? c.afterRev : c.beforeRev,
+          item: (target ?? source)!,
+          chain: false,
+        };
+        reqs.push(req);
+        if (kind !== "restore")
+          this.display.preview(req.id, target ? { ...target, revision: req.base } : null, req.opId);
+      }
+      this.#submit(
+        reqs,
+        (out) => {
+          const confirmed = new Map<string, number>();
+          for (const req of reqs) {
+            const o = out.get(req.opId);
+            if (o?.ok) confirmed.set(req.id, o.revision);
+          }
+          this.#notifyFailures(out.values());
+          done(confirmed);
+          this.changed();
+        },
+        (req, revision) => {
+          // The original step may already have closed. Keep the late effect reversible on the current stack.
+          const change = contents.get(req.id);
+          if (!change) return;
+          const target = undo ? change.before : change.after;
+          this.history.record({
+            type: "items",
+            changes: [
+              {
+                id: req.id,
+                before: undo ? change.after : change.before,
+                after: target ? { ...target, revision } : null,
+                beforeRev: req.base,
+                afterRev: revision,
+              },
+            ],
+          });
+        },
+      );
+    },
     usable: (item) =>
       !!this.scene && item.scene === this.scene.id && (item.expiresAt === null || this.now() < goneAt(item)),
     restoreLayers: (nodes) => this.#upsertLayers(nodes),
-    removeLayers: (ids) => this.#deleteLayersRaw(ids, "delete"),
+    removeLayers: (ids, done) => this.#requestLayerRemoval(ids, done),
     layersUsable: (scene) => !!this.scene && (!scene || scene === this.scene.id) && this.can("layers"),
   };
 
@@ -2493,24 +3163,34 @@ export class Session implements ToolHost, RenderHost {
     return this.history.canUndo || this.media.canUndo;
   }
 
-  undo(): Command | null {
+  /**
+   * Undo the newest own command as conditional writes. It waits until this client's own pending edits are
+   * answered (so they are recorded first); objects changed elsewhere meanwhile report a conflict and stay.
+   */
+  undo(): boolean {
     this.cancelGesture();
     if (this.#mediaUndo) {
       this.media.undo();
       this.changed();
-      return null;
+      return true;
     }
-    const cmd = this.history.undo(this.#executor);
-    if (!cmd) this.notify("info", "Notify.NothingToUndo");
-    this.changed();
-    return cmd;
+    this.#whenIdle(() =>
+      this.history.undo(this.#executor, (cmd, attempted) => {
+        if (!cmd && !attempted) this.notify("info", "Notify.NothingToUndo");
+        this.changed();
+      }),
+    );
+    return true;
   }
 
-  redo(): Command | null {
-    const cmd = this.history.redo(this.#executor);
-    if (!cmd) this.notify("info", "Notify.NothingToRedo");
-    this.changed();
-    return cmd;
+  redo(): boolean {
+    this.#whenIdle(() =>
+      this.history.redo(this.#executor, (cmd, attempted) => {
+        if (!cmd && !attempted) this.notify("info", "Notify.NothingToRedo");
+        this.changed();
+      }),
+    );
+    return true;
   }
 
   /* -------------------------------------------- */
@@ -2521,11 +3201,12 @@ export class Session implements ToolHost, RenderHost {
   #clearTargets(scope: ClearScope, authorId: string, lid?: string): Entry[] {
     const targetLid = lid ?? this.drawingLayer().id;
     return [...this.store.values()].filter((e) => {
+      if (e.state !== "stored" && e.state !== "temp") return false;
       const it = e.item;
       const temp = it.expiresAt !== null;
       switch (scope) {
         case "mine":
-          return temp && it.author === authorId && e.state !== "live";
+          return temp && it.author === authorId;
         case "screen":
           return temp && it.mode === "screen";
         case "mapTemp":
@@ -2566,52 +3247,26 @@ export class Session implements ToolHost, RenderHost {
     }
   }
 
-  /** Apply a clear locally and broadcast it (confirmation is the caller's job). */
+  /**
+   * Clear the snapshot the user saw (confirmation is the caller's job). The arbiters decide each
+   * deletion against that snapshot's revision; there is no second scope-wide write.
+   */
   clear(scope: ClearScope, lid?: string): number {
     if (!this.scene || !this.mayClear(scope)) return 0;
-    const targetLid = scope === "layer" ? (lid ?? this.drawingLayer().id) : undefined;
-    const targets = this.#clearTargets(scope, game.user.id, targetLid);
-    for (const e of targets) {
-      this.store.remove(e.item.id);
-      this.#clearPending(e.item.id);
-    }
-    this.net.send(targetLid ? { t: "c", scope, lid: targetLid } : { t: "c", scope });
-    if (this.isRelay && (scope === "minePermanent" || scope === "permanent" || scope === "layer"))
-      this.#relayClear(this.scene, scope, game.user, targetLid);
     if (scope === "media") {
       this.media.clearLocal();
       if (this.isRelay) this.media.relayClear(this.scene);
+      this.net.send({ t: "c", scope: "media" });
+      this.changed();
+      return 0;
     }
-    // Only clearing your own marks is undoable (restoring others' marks would re-author them).
-    const own = targets.map((e) => e.item).filter((i) => i.author === game.user.id);
-    if (own.length && (scope === "mine" || scope === "minePermanent"))
-      this.history.record({ type: "delete", items: own });
+    const targets = this.#clearTargets(scope, game.user.id, lid);
+    this.#edit(
+      targets.map((e) => ({ before: e.item, after: null })),
+      { record: scope === "mine" || scope === "minePermanent", chain: false },
+    );
     this.changed();
     return targets.length;
-  }
-
-  #relayClear(
-    scene: FoundryScene,
-    scope: "minePermanent" | "permanent" | "layer",
-    sender: FoundryUser,
-    lid?: string,
-  ): void {
-    const raw = rawItems(scene);
-    const tree = scope === "layer" ? this.#treeFor(scene) : null;
-    const ids = Object.entries(raw)
-      .filter(([, v]) => {
-        if (!v || typeof v !== "object") return false;
-        const w = v as { author?: string; lid?: string; layer?: MapLayer; role?: string };
-        if (scope === "permanent") return true;
-        if (scope === "minePermanent") return w.author === sender.id;
-        if (scope === "layer" && lid && tree) {
-          if (w.role === "mask") return w.lid === lid;
-          return tree.resolveItemLayer({ lid: w.lid, layer: w.layer ?? "above" }).id === lid;
-        }
-        return false;
-      })
-      .map(([id]) => id);
-    if (ids.length) this.writer.delete(scene, ids);
   }
 
   /** Move own (or manageable) map items to a target layer node. */
@@ -2626,15 +3281,14 @@ export class Session implements ToolHost, RenderHost {
       if (i.mode !== "map" || i.role === "mask") continue;
       const curLid = this.layers.resolveItemLayer(i).id;
       if (curLid === target.id && i.layer === target.plane) continue;
-      const next: ScribbleItem = { ...i, layer: target.plane, revision: i.revision + 1 };
+      const next: ScribbleItem = { ...i, layer: target.plane };
       if (isBase) delete next.lid;
       else next.lid = target.id;
       before.push(i);
       after.push(next);
     }
     if (!after.length) return;
-    this.#replaceItems(after);
-    this.history.record({ type: "update", before, after });
+    this.#edit(before.map((b, i) => ({ before: b, after: after[i]! })));
     this.changed();
   }
 
@@ -2686,33 +3340,83 @@ export class Session implements ToolHost, RenderHost {
     return true;
   }
 
-  #deleteLayersRaw(ids: string[], itemsMode: LayerDeleteItems): void {
-    if (!this.scene || !ids.length) return;
-    const clean = ids.filter((id) => !isBaseLayerId(id) && !isMediaLayerId(id));
-    if (!clean.length) return;
-    const delSet = new Set(clean);
-    for (const id of clean) this.#rawLayers.delete(id);
+  #applyLayerRemoval(ids: string[]): void {
+    const delSet = new Set(ids);
+    let changed = false;
+    for (const id of ids) if (this.#rawLayers.delete(id)) changed = true;
+    if (!changed) return;
     if (this.editingMaskLid && delSet.has(this.editingMaskLid)) this.editingMaskLid = null;
-    if (this.isRelay) this.writer.deleteLayers(this.scene, clean);
     this.#rebuildLayerTree();
-    for (let i = 0; i < clean.length; i += MAX_LAYER_BATCH) {
-      this.net.send({ t: "Ld", ids: clean.slice(i, i + MAX_LAYER_BATCH), items: itemsMode });
-    }
     this.changed();
   }
 
-  #queueLayerRemoval(scene: FoundryScene, ids: string[], target: LayerNode | null) {
-    const removed = new Set(ids);
-    const deletes: string[] = [];
-    const moves: ScribbleItem[] = [];
-    for (const [id, raw] of this.writer.currentItems(scene)) {
-      const wire = raw as Partial<WireItem> | null;
-      if (!wire?.lid || !removed.has(wire.lid)) continue;
-      const item = target && wire.role !== "mask" ? readStored(scene, id, raw, this.now()) : null;
-      if (item && target) moves.push(this.#itemMovedToLayer(item, target));
-      else deletes.push(id);
+  #requestLayerRemoval(ids: string[], done: (ok: boolean) => void): void {
+    const scene = this.scene;
+    const gm = activeGM();
+    const clean = [...new Set(ids.filter((id) => !isBaseLayerId(id) && !isMediaLayerId(id)))];
+    if (!scene || !gm || !clean.length) return done(false);
+    const opId = randomId(16);
+    const removal: LayerRemoval = { to: gm.id, ids: clean, done };
+    this.#layerRemovals.set(opId, removal);
+    const onSent = () => {
+      if (this.#layerRemovals.has(opId))
+        removal.timer = setTimeout(() => this.#finishLayerRemoval(opId, false, "failed"), PENDING_TIMEOUT_MS);
+    };
+    if (this.isRelay) {
+      onSent();
+      this.#decideLayerRemoval(scene, game.user, clean, opId, (r) => this.#onResults([r], gm.id));
+    } else if (
+      !this.net.send({ t: "Ld", ids: clean, opId, to: gm.id }, scene.id, onSent, () => this.#layerRemovals.has(opId))
+    ) {
+      this.#finishLayerRemoval(opId, false, "failed");
     }
-    return this.writer.removeLayers(scene, ids, deletes, moves);
+  }
+
+  #finishLayerRemoval(opId: string, ok: boolean, reason?: OpFailure): void {
+    const removal = this.#layerRemovals.get(opId);
+    if (!removal) return;
+    this.#layerRemovals.delete(opId);
+    clearTimeout(removal.timer);
+    if (ok) this.#applyLayerRemoval(removal.ids);
+    else if (reason) this.#notifyFailures([{ ok: false, revision: -1, base: -1, reason }]);
+    removal.done(ok);
+    this.#flushIdle();
+  }
+
+  /** Remove only empty layer metadata. Do not re-read and mutate an item rejected by its arbiter. */
+  #decideLayerRemoval(
+    scene: FoundryScene,
+    sender: FoundryUser,
+    ids: string[],
+    opId: string,
+    reply: (r: OpResult) => void,
+  ): void {
+    const key = this.#opKey(scene, sender, opId);
+    const seen = this.#seenOps.get(key);
+    if (seen) return reply(seen);
+    if (seen === null) return;
+    const finish = (reason?: OpFailure) => {
+      const result: OpResult = { opId, id: ids[0]!, ok: !reason, revision: -1, reason };
+      this.#rememberResult(key, result);
+      if (!reason && this.scene?.id === scene.id) this.#applyLayerRemoval(ids);
+      reply(result);
+    };
+    if (!this.isRelay || !this.can("layers", sender) || ids.some((id) => isBaseLayerId(id) || isMediaLayerId(id)))
+      return finish("permission");
+    const removed = new Set(ids);
+    const contains = (entry: unknown) => {
+      const lid = (entry as Partial<WireItem> | null)?.lid;
+      return !!lid && removed.has(lid);
+    };
+    const here = this.scene?.id === scene.id;
+    if (
+      [...this.writer.currentItems(scene).values()].some(contains) ||
+      Object.values(rawItems(scene)).some(contains) ||
+      (here && [...this.store.values()].some((e) => e.item.expiresAt !== null && contains(e.item)))
+    )
+      return finish("conflict");
+    this.#seenOps.set(key, null);
+    this.writer.deleteLayers(scene, ids, (ok) => finish(ok ? undefined : "failed"));
   }
 
   #itemMovedToLayer(item: ScribbleItem, target: LayerNode): ScribbleItem {
@@ -2897,22 +3601,31 @@ export class Session implements ToolHost, RenderHost {
           planeChangedIds.add(d.id);
         }
       }
-      // Keep item.layer synced with its node's plane for fog policy and fallback.
-      for (const e of this.store.values()) {
+      // Keep item.layer synced with its node's plane for fog policy and fallback (each item's arbiter decides).
+      for (const e of this.display.values()) {
         if (e.item.mode === "map" && e.item.lid && planeChangedIds.has(e.item.lid) && e.item.layer !== plane) {
           movedItemsBefore.push(e.item);
-          movedItemsAfter.push({ ...e.item, layer: plane, revision: e.item.revision + 1 });
+          movedItemsAfter.push({ ...e.item, layer: plane });
         }
       }
     }
 
     if (!this.#upsertLayers(after)) return false;
-    const cmds: Command[] = [{ type: "layers", before, after, scene: this.scene!.id }];
-    if (movedItemsAfter.length) {
-      this.#replaceItems(movedItemsAfter);
-      cmds.push({ type: "update", before: movedItemsBefore, after: movedItemsAfter });
+    const layers: Command = { type: "layers", before, after, scene: this.scene!.id };
+    if (!movedItemsAfter.length) {
+      this.history.record(layers);
+      return true;
     }
-    this.history.record(cmds.length === 1 ? cmds[0]! : { type: "compound", cmds });
+    this.#edit(
+      movedItemsBefore.map((b, i) => ({ before: b, after: movedItemsAfter[i]! })),
+      {
+        record: false,
+        done: (accepted) =>
+          this.history.record(
+            accepted.length ? { type: "compound", cmds: [layers, { type: "items", changes: accepted }] } : layers,
+          ),
+      },
+    );
     return true;
   }
 
@@ -2940,45 +3653,31 @@ export class Session implements ToolHost, RenderHost {
     if (targetLid && (!targetNode || targetNode.kind !== "layer" || this.layers.effectiveLocked(targetLid)))
       return false;
     const effectiveMode: LayerDeleteItems = targetNode ? `move:${targetNode.id}` : "delete";
-    if (this.isRelay && this.#queueLayerRemoval(this.scene!, delIds, targetNode ?? null)) {
-      this.notify("warn", "Notify.Budget");
-      return false;
-    }
+    const scene = this.scene!;
 
-    const affectedItems: ScribbleItem[] = [];
-    const movedBefore: ScribbleItem[] = [];
-    const movedAfter: ScribbleItem[] = [];
-    const deletedMaskItems: ScribbleItem[] = [];
+    // Settle the explicit item changes first. Only then ask the active GM to remove the empty layer.
+    const changes: EditChange[] = [];
     for (const e of this.store.values()) {
       const it = e.item;
-      if (it.mode !== "map" || !it.lid || !delSet.has(it.lid)) continue;
-      if (effectiveMode === "delete") {
-        affectedItems.push(it);
-      } else if (it.role === "mask") {
-        deletedMaskItems.push(it);
-      } else if (targetNode) {
-        movedBefore.push(it);
-        movedAfter.push(this.#itemMovedToLayer(it, targetNode));
-      }
+      if (it.mode !== "map" || !it.lid || !delSet.has(it.lid) || e.state === "live" || e.state === "pending") continue;
+      if (effectiveMode === "delete" || it.role === "mask") changes.push({ before: it, after: null });
+      else if (targetNode) changes.push({ before: it, after: this.#itemMovedToLayer(it, targetNode) });
     }
-
-    for (const it of [...affectedItems, ...deletedMaskItems]) {
-      this.store.remove(it.id);
-      this.#clearPending(it.id);
-    }
-    for (const it of movedAfter) {
-      const entry = this.store.get(it.id);
-      if (entry) this.store.put(it, entry.state);
-    }
-
-    this.#deleteLayersRaw(delIds, effectiveMode);
-
-    const cmds: Command[] = [];
-    if (affectedItems.length) cmds.push({ type: "delete", items: affectedItems });
-    if (deletedMaskItems.length) cmds.push({ type: "delete", items: deletedMaskItems });
-    if (movedAfter.length) cmds.push({ type: "update", before: movedBefore, after: movedAfter });
-    cmds.push({ type: "layers", before: [...delNodes.values()], after: [], scene: this.scene!.id });
-    this.history.record(cmds.length === 1 ? cmds[0]! : { type: "compound", cmds });
+    this.#edit(changes, {
+      record: false,
+      chain: false,
+      done: (accepted, failed) => {
+        if (this.scene?.id !== scene.id) return;
+        const cmds: Command[] = accepted.length ? [{ type: "items", changes: accepted }] : [];
+        const record = (removed: boolean) => {
+          if (this.scene?.id !== scene.id) return;
+          if (removed) cmds.push({ type: "layers", before: [...delNodes.values()], after: [], scene: scene.id });
+          if (cmds.length) this.history.record(cmds.length === 1 ? cmds[0]! : { type: "compound", cmds });
+        };
+        if (failed) record(false);
+        else this.#requestLayerRemoval(delIds, record);
+      },
+    });
     return true;
   }
 
@@ -2999,17 +3698,24 @@ export class Session implements ToolHost, RenderHost {
     if (!this.#requireLayerAccess()) return false;
     const node = this.layers.get(lid);
     if (!node?.mask) return false;
-    const maskItems = [...this.store.values()]
-      .filter((e) => e.item.role === "mask" && e.item.lid === lid)
+    const maskItems = [...this.display.values()]
+      .filter((e) => e.item.role === "mask" && e.item.lid === lid && e.state !== "live" && e.state !== "pending")
       .map((e) => e.item);
     const next = { ...node, rev: node.rev + 1 };
     delete next.mask;
     if (!this.#upsertLayers([next])) return false;
     if (this.editingMaskLid === lid) this.editingMaskLid = null;
-    if (maskItems.length) this.#removeItems(maskItems);
-    const cmds: Command[] = [{ type: "layers", before: [node], after: [next], scene: this.scene!.id }];
-    if (maskItems.length) cmds.push({ type: "delete", items: maskItems });
-    this.history.record(cmds.length === 1 ? cmds[0]! : { type: "compound", cmds });
+    const layers: Command = { type: "layers", before: [node], after: [next], scene: this.scene!.id };
+    this.#edit(
+      maskItems.map((item) => ({ before: item, after: null })),
+      {
+        record: false,
+        done: (accepted) =>
+          this.history.record(
+            accepted.length ? { type: "compound", cmds: [layers, { type: "items", changes: accepted }] } : layers,
+          ),
+      },
+    );
     return true;
   }
 
@@ -3121,7 +3827,7 @@ export class Session implements ToolHost, RenderHost {
   #receive({ msg, sender }: Inbound): void {
     const here = !!this.scene && msg.scene === this.scene.id;
     const relay = this.isRelay;
-    if (!here && !relay && msg.t !== "mu" && !(msg.t === "c" && msg.scope === "media")) return;
+    if (!here && !relay && msg.t !== "mu" && msg.t !== "c") return;
     const scene = here ? this.scene! : game.scenes?.get(msg.scene);
     if (!scene) return;
     const th = settings.thresholds();
@@ -3136,9 +3842,16 @@ export class Session implements ToolHost, RenderHost {
         if (!may(item.mode === "map" ? "map" : "screen")) return;
         const existing = here ? this.store.get(item.id) : undefined;
         if (existing && existing.item.author !== sender.id) return;
-        // Start/end only create or finish a live mark. Edits to saved marks go through u/U.
+        // Start/end only create or finish a live mark. Edits of existing marks go through `w`.
         if (existing && existing.state !== "live") return;
         if (relay && this.writer.currentItem(scene, item.id)) return;
+        // A deleted id comes back only through a restore that matches its tombstone, never as a new mark.
+        if (relay && this.writer.currentTomb(scene, item.id)) {
+          if (msg.t === "e" && msg.persist)
+            this.net.send({ t: "n", to: sender.id, id: item.id, reason: "invalid" }, scene.id);
+          return;
+        }
+        if (here && (this.#known.get(item.id)?.gone || this.#tempTombs.has(this.#tempKey(sender.id, item.id)))) return;
         const permanent = item.expiresAt === null;
         if (permanent && (item.mode !== "map" || !may("permanent") || item.kind === "laser")) {
           if (msg.t === "e" && relay && msg.persist)
@@ -3150,6 +3863,7 @@ export class Session implements ToolHost, RenderHost {
           const tree = this.#treeFor(scene);
           if (
             !this.#mayWriteItemLayer(tree, item, sender) ||
+            (permanent && relay && item.lid && (!tree.has(item.lid) || this.writer.layerDeleting(scene, item.lid))) ||
             (existing && !this.#mayWriteItemLayer(tree, existing.item, sender))
           ) {
             if (msg.t === "e" && relay && msg.persist)
@@ -3222,53 +3936,25 @@ export class Session implements ToolHost, RenderHost {
         this.#liveSeen.delete(msg.id);
         return;
       }
-      case "d": {
-        const storedIds: string[] = [];
-        const raw = relay ? rawItems(scene) : {};
-        for (const id of msg.ids) {
-          const entry = here ? this.store.get(id) : undefined;
-          // A permanent item may still be queued for writing (deleted right after drawing, e.g. by undo).
-          const queued = relay ? this.writer.queued(scene, id) : undefined;
-          const rawEntry = raw[id] as Partial<WireItem> | undefined;
-          const author = entry?.item.author ?? rawEntry?.author ?? queued?.author;
-          if (!author || !mayModify(sender.id, sender.role, author, th)) continue;
-          const mode = entry?.item.mode ?? rawEntry?.mode ?? queued?.mode;
-          if (mode === "map") {
-            const role = entry?.item.role ?? rawEntry?.role ?? queued?.role;
-            const lid = entry?.item.lid ?? rawEntry?.lid ?? queued?.lid;
-            const layer = (entry?.item.layer ?? rawEntry?.layer ?? queued?.layer ?? "above") as MapLayer;
-            const tree = this.#treeFor(scene);
-            const node = tree.resolveItemLayer({ lid, layer });
-            if (this.#checkLayerWrite(tree, node, sender, role === "mask", !!lid) !== "ok") continue;
-          }
-          if (relay && (raw[id] || queued)) storedIds.push(id);
-          if (entry) {
-            this.store.remove(id);
-            this.#clearPending(id);
-          }
-        }
-        if (storedIds.length) this.writer.delete(scene, storedIds);
+      case "w": {
+        if (msg.to !== game.user.id) return;
+        this.#arbitrate(scene, sender, msg.ops, (results) => {
+          for (const chunk of chunked(results, () => 80))
+            this.net.send({ t: "W", to: sender.id, results: chunk }, scene.id);
+        });
         return;
       }
-      case "u":
-        this.#receiveUpdate(msg.item, sender, scene, here, relay);
+      case "W":
+        if (here && msg.to === game.user.id) this.#onResults(msg.results, sender.id);
         return;
-      case "U":
-        for (const wire of msg.items) this.#receiveUpdate(wire, sender, scene, here, relay);
+      case "a":
+        if (here) this.#receiveApplied(msg.items, msg.gone, sender, scene);
+        return;
+      case "g":
+        if (here && (!msg.to || msg.to === game.user.id)) this.#receivePlacements(msg.placements, sender, scene);
         return;
       case "c": {
-        const scope = msg.scope;
-        const own = scope === "mine" || scope === "minePermanent";
-        if (!own && !may("manage")) return;
-        if (here) {
-          for (const e of this.#clearTargets(scope, sender.id, msg.lid)) {
-            this.store.remove(e.item.id);
-            this.#clearPending(e.item.id);
-          }
-        }
-        if (relay && (scope === "minePermanent" || scope === "permanent" || scope === "layer"))
-          this.#relayClear(scene, scope, sender, msg.lid);
-        if (scope === "media") {
+        if (may("manage")) {
           this.media.clearLocal(scene);
           if (relay) this.media.relayClear(scene);
         }
@@ -3299,40 +3985,10 @@ export class Session implements ToolHost, RenderHost {
         return;
       }
       case "Ld": {
-        if (!may("layers")) return;
-        const validIds = msg.ids.filter((id) => !isBaseLayerId(id) && !isMediaLayerId(id));
-        if (!validIds.length) return;
-        const delSet = new Set(validIds);
-        const tree = this.#treeFor(scene);
-        const targetLid = msg.items.startsWith("move:") ? msg.items.slice(5) : null;
-        const targetNode = targetLid && !delSet.has(targetLid) ? tree.get(targetLid) : null;
-        if (targetLid && (!targetNode || targetNode.kind !== "layer" || tree.effectiveLocked(targetLid))) return;
-        const moveTarget = targetNode ?? null;
-
-        if (relay) {
-          const refusal = this.#queueLayerRemoval(scene, validIds, moveTarget);
-          if (refusal) {
-            this.net.send({ t: "n", to: sender.id, id: validIds[0]!, reason: refusal }, scene.id);
-            return;
-          }
-        }
-        if (here) {
-          for (const id of validIds) this.#rawLayers.delete(id);
-          if (this.editingMaskLid && delSet.has(this.editingMaskLid)) this.editingMaskLid = null;
-          for (const e of [...this.store.values()]) {
-            const it = e.item;
-            if (it.mode !== "map" || !it.lid || !delSet.has(it.lid)) continue;
-            if (!moveTarget || it.role === "mask") {
-              this.store.remove(it.id);
-              this.#clearPending(it.id);
-            } else {
-              this.store.put(this.#itemMovedToLayer(it, moveTarget), e.state);
-            }
-          }
-          this.#rebuildLayerTree();
-          this.onRefresh?.();
-          this.changed();
-        }
+        if (!relay || msg.to !== game.user.id) return;
+        this.#decideLayerRemoval(scene, sender, msg.ids, msg.opId, (r) =>
+          this.net.send({ t: "W", to: sender.id, results: [r] }, scene.id),
+        );
         return;
       }
       case "q": {
@@ -3343,17 +3999,17 @@ export class Session implements ToolHost, RenderHost {
           .map((e) => toWire(e.item));
         for (let i = 0; i < mine.length; i += 50)
           this.net.send({ t: "r", to: sender.id, items: mine.slice(i, i + 50) });
+        const placements = [...this.#placementGrants.values()].map((value) => value.placement);
+        for (const chunk of chunked(placements, () => 120)) this.net.send({ t: "g", to: sender.id, placements: chunk });
         return;
       }
       case "r": {
         if (!here || msg.to !== game.user.id) return;
-        const tree = this.#treeFor(scene);
         for (const wire of msg.items) {
           const item = sanitizeItem(wire, this.#ctx(scene, sender.id, false));
-          if (!item || this.store.has(item.id)) continue;
-          if (!may(item.mode === "map" ? "map" : "screen")) continue;
-          if (!this.#mayWriteItemLayer(tree, item, sender)) continue;
-          this.store.put(item, "temp");
+          if (!item || this.store.has(item.id) || this.#known.get(item.id)?.gone) continue;
+          if (this.#tempTombs.has(this.#tempKey(sender.id, item.id))) continue;
+          this.#applyTempVersion(item, sender, scene);
         }
         return;
       }
@@ -3383,35 +4039,131 @@ export class Session implements ToolHost, RenderHost {
     }
   }
 
-  /** An item replaced by its author or a manager (`u`, or one entry of `U`). */
-  #receiveUpdate(wire: WireItem, sender: FoundryUser, scene: FoundryScene, here: boolean, relay: boolean): void {
-    if (!wire || typeof wire !== "object") return;
-    const id = (wire as { id?: unknown }).id;
-    if (typeof id !== "string") return;
-    const th = settings.thresholds();
-    const entry = here ? this.store.get(id) : undefined;
-    const storedRaw = relay ? this.writer.currentItem(scene, id) : undefined;
-    const current = (storedRaw ? readStored(scene, id, storedRaw, this.now()) : null) ?? entry?.item;
-    if (!current || !mayModify(sender.id, sender.role, current.author, th)) return;
-    if (current.expiresAt !== null && this.now() >= goneAt(current)) return;
-    // An update keeps the current author's identity and lifetime even if it was queued.
-    if ((wire.expiresAt === null) !== (current.expiresAt === null)) return;
-    const item = sanitizeItem(
-      { ...wire, createdAt: current.createdAt, expiresAt: current.expiresAt, fadeDuration: current.fadeDuration },
-      { ...this.#ctx(scene, current.author, current.expiresAt === null), allowExpired: true },
-    );
-    if (!item || item.mode !== current.mode || item.kind !== current.kind) return;
+  /**
+   * A temporary item's author published accepted versions and tombstones (`a`). Only the author decides about
+   * its temporary items, so only its copies are taken, and never one older than what this client knows.
+   */
+  #receiveApplied(
+    wires: readonly WireItem[],
+    gone: readonly WireTomb[],
+    sender: FoundryUser,
+    scene: FoundryScene,
+  ): void {
+    for (const [id, revision] of gone) {
+      this.#rememberTempTomb(sender.id, id, revision);
+      const entry = this.store.get(id);
+      if (!entry || entry.item.author !== sender.id || entry.item.expiresAt === null) continue;
+      if (entry.item.revision >= revision) continue;
+      this.store.remove(id);
+      this.#clearPending(id);
+      this.#remember(id, revision, true);
+    }
+    for (const wire of wires) {
+      const item = sanitizeItem(wire, { ...this.#ctx(scene, sender.id, false), allowExpired: true });
+      if (item) this.#applyTempVersion(item, sender, scene);
+    }
+  }
+
+  #tempKey(author: string, id: string): string {
+    return `${author}:${id}`;
+  }
+
+  #rememberTempTomb(author: string, id: string, revision: number): void {
+    const key = this.#tempKey(author, id);
+    if (revision < (this.#tempTombs.get(key)?.rev ?? 0)) return;
+    this.#tempTombs.delete(key);
+    this.#tempTombs.set(key, { rev: revision, at: performance.now() });
+    if (this.#tempTombs.size > KNOWN_MAX) this.#tempTombs.delete(this.#tempTombs.keys().next().value!);
+  }
+
+  #placementOf(item: ScribbleItem, revision = item.revision): WirePlacement {
+    return {
+      author: item.author,
+      id: item.id,
+      revision,
+      layer: item.layer,
+      lid: item.lid,
+      mask: item.role === "mask" ? true : undefined,
+    };
+  }
+
+  #placementKey(p: WirePlacement): string {
+    return JSON.stringify([p.author, p.id, p.revision, p.lid, p.layer, p.mask]);
+  }
+
+  #recordPlacement(req: OpRequest, revision: number, out: WirePlacement[]): void {
+    const item = req.item;
+    if (
+      req.kind === "delete" ||
+      item.expiresAt === null ||
+      item.scene !== this.scene?.id ||
+      item.mode !== "map" ||
+      item.kind === "laser" ||
+      item.author === game.user.id ||
+      !this.can("manage")
+    )
+      return;
+    const placement = this.#placementOf(item, revision);
+    const id = this.#tempKey(item.author, item.id);
+    if ((this.#placementGrants.get(id)?.placement.revision ?? -1) > revision) return;
+    this.#placementGrants.delete(id);
+    this.#placementGrants.set(id, { placement, at: performance.now() });
+    if (this.#placementGrants.size > MAX_APPLIED_LOOKUP)
+      this.#placementGrants.delete(this.#placementGrants.keys().next().value!);
+    out.push(placement);
+  }
+
+  /**
+   * Authenticate the operator from their own delivery, never from a field on the author's `a`.
+   * A grant cannot modify the item by itself and permits exactly one placement at one revision.
+   */
+  #receivePlacements(placements: readonly WirePlacement[], sender: FoundryUser, scene: FoundryScene): void {
+    if (!this.can("manage", sender)) return;
+    const tree = this.#treeFor(scene);
+    for (const placement of placements) {
+      const author = game.users.get(placement.author);
+      if (!author || author.id === sender.id) continue;
+      const node = placement.lid ? tree.get(placement.lid) : tree.get(BASE_LAYER_ID[placement.layer]);
+      if (!node || this.#checkLayerWrite(tree, node, sender, !!placement.mask, !!placement.lid) !== "ok") continue;
+      const key = this.#placementKey(placement);
+      this.#placements.delete(key);
+      this.#placements.set(key, performance.now());
+      if (this.#placements.size > MAX_APPLIED_LOOKUP) this.#placements.delete(this.#placements.keys().next().value!);
+      const waiting = this.#waitingApplied.get(key);
+      if (waiting) {
+        this.#waitingApplied.delete(key);
+        this.#receiveApplied([waiting.wire], [], author, scene);
+      }
+    }
+  }
+
+  #applyTempVersion(item: ScribbleItem, sender: FoundryUser, scene: FoundryScene): void {
+    if (item.expiresAt === null || this.now() >= goneAt(item)) return;
+    const existing = this.store.get(item.id);
+    if (
+      existing &&
+      (existing.item.author !== sender.id ||
+        existing.item.expiresAt === null ||
+        existing.item.revision >= item.revision)
+    )
+      return;
+    if ((this.#known.get(item.id)?.rev ?? -1) >= item.revision) return;
+    if ((this.#tempTombs.get(this.#tempKey(sender.id, item.id))?.rev ?? -1) >= item.revision) return;
+    if (!this.can(item.mode, sender) && !this.can("manage", sender)) return;
     if (item.mode === "map" && item.kind !== "laser") {
       const tree = this.#treeFor(scene);
-      if (!this.#mayWriteItemLayer(tree, current, sender) || !this.#mayWriteItemLayer(tree, item, sender)) return;
-    }
-    if (item.expiresAt === null) {
-      if (relay && storedRaw) {
-        const refusal = this.writer.write(scene, item);
-        if (refusal) this.net.send({ t: "n", to: sender.id, id: item.id, reason: refusal }, scene.id);
+      if (!this.#mayWriteItemLayer(tree, item, sender)) {
+        const key = this.#placementKey(this.#placementOf(item));
+        if (!this.#placements.has(key)) {
+          this.#waitingApplied.set(key, { wire: toWire(item), at: performance.now() });
+          if (this.#waitingApplied.size > MAX_APPLIED_LOOKUP)
+            this.#waitingApplied.delete(this.#waitingApplied.keys().next().value!);
+          return;
+        }
       }
-      if (here && entry) this.store.put(item, entry.state);
-    } else if (here && entry) this.store.put(item, entry.state === "live" ? "live" : "temp");
+    }
+    this.store.put(item, existing?.state === "live" ? "live" : "temp");
+    this.#remember(item.id, item.revision, false);
   }
 
   /** Send a raw message (API/debug). */

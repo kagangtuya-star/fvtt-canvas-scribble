@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { LIMITS, MODULE_ID } from "../src/constants.ts";
 import { toWire } from "../src/core/sanitize.ts";
-import { SceneWriter, readStored, sceneRef, storedBytes } from "../src/foundry/persistence.ts";
+import { MAX_TOMBS, SceneWriter, rawTombs, readStored, sceneRef, storedBytes } from "../src/foundry/persistence.ts";
 import { ALICE, BOB, SCENE, makeItem } from "./helpers.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -22,10 +22,10 @@ function fakeScene(items: Record<string, unknown> = {}) {
       const flags = scene.flags[MODULE_ID];
       for (const [key, value] of Object.entries(data)) {
         const path = key.split(".").slice(2);
-        if (path[0] === "items") {
-          flags.items ??= {};
-          if (path[1]!.startsWith("-=")) delete flags.items[path[1]!.slice(2)];
-          else flags.items[path[1]!] = value;
+        if ((path[0] === "items" || path[0] === "tombs") && path[1]) {
+          const bag = (flags[path[0]] ??= {});
+          if (path[1].startsWith("-=") || value === G._del) delete bag[path[1].replace(/^-=/, "")];
+          else bag[path[1]] = value;
         } else flags[path[0]!] = value;
       }
     },
@@ -41,6 +41,24 @@ describe("persistence", () => {
   });
   after(() => {
     delete G.game;
+  });
+
+  it("keeps at most the newest 512 tombstones even when a single batch creates more", async () => {
+    const items = Array.from({ length: MAX_TOMBS + 1 }, () => makeItem({ expiresAt: null }));
+    const scene = fakeScene(Object.fromEntries(items.map((item) => [item.id, toWire(item)])));
+    scene.flags[MODULE_ID].tombs = { OldTomb: { r: 1, a: ALICE, t: 1 } };
+    const writer = new SceneWriter(() => 1e9);
+    writer.delete(
+      scene,
+      items.map((item) => item.id),
+    );
+    await writer.drain();
+    const tombs = rawTombs(scene);
+    assert.equal(Object.keys(tombs).length, MAX_TOMBS);
+    assert.equal(tombs.OldTomb, undefined);
+    assert.equal(tombs[items[0]!.id], undefined);
+    assert.equal(Object.keys(scene.flags[MODULE_ID].items).length, 0);
+    assert.equal(writer.currentTomb(scene, items.at(-1)!.id)?.r, 1);
   });
 
   it("reads stored items with their stored author, and only permanent map items", () => {
@@ -124,9 +142,17 @@ describe("persistence", () => {
       const writer = new SceneWriter(() => 1e9);
       writer.delete(scene, [a.id]);
       await flush().catch(() => {});
-      const keys = Object.keys(scene.updates[0] ?? {});
-      assert.deepEqual(keys, [`flags.${MODULE_ID}.items.${a.id}`]);
-      assert.equal(scene.updates[0][keys[0]!], G._del);
+      const update = scene.updates[0] ?? {};
+      assert.deepEqual(Object.keys(update).sort(), [
+        `flags.${MODULE_ID}.items.${a.id}`,
+        `flags.${MODULE_ID}.tombs.${a.id}`,
+      ]);
+      assert.equal(update[`flags.${MODULE_ID}.items.${a.id}`], G._del);
+      assert.deepEqual(update[`flags.${MODULE_ID}.tombs.${a.id}`], {
+        r: a.revision + 1,
+        a: a.author,
+        t: update[`flags.${MODULE_ID}.tombs.${a.id}`].t,
+      });
     } finally {
       delete G._del;
       G.game = { release: { generation: 13 } };

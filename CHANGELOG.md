@@ -40,12 +40,18 @@ First release.
   monotone response curves and presets, several sensors per parameter, and a test pad in the Brush Studio. Marks keep
   their dynamics and look the same on every client; marks without custom dynamics are drawn exactly as before.
 - Selection: marquee and lasso (touch / contain, add / subtract), multi-selection, select all, and a free-transform
-  frame with scale, rotate, pivot, skew, distort, perspective, flip and numeric scale / angle. Batch `U` update
-  message.
+  frame with scale, rotate, pivot, skew, distort, perspective, flip and numeric scale / angle.
+- Concurrent editing (socket protocol 2): every edit, delete, restore, undo and redo of an existing mark is a
+  conditional write decided by one arbiter — the active GM for permanent marks, the author for temporary ones. The
+  first request based on a revision wins and later ones report a conflict and keep the latest content; permanent
+  results are confirmed only after the Scene write. Deletions leave versioned tombstones, undo / redo write new
+  revisions, and previews stay in a local overlay that is dropped on conflict, cancel or failure.
 - English and Simplified Chinese.
 
 ### Fixed
 
+- Concurrent editing: clears and layer removal respect item conflicts, late receipts cannot revive deleted marks,
+  and large batches remain undoable while queued for sending. Manager-approved temporary placements sync to peers.
 - Wet media: reconcile late bakes per chunk, replay recent paint on scene return, and prevent older saves from
   overwriting newer paint or resurrecting cleared or undone paint. Reserve slots before applying GPU dabs, and cap
   live simulation and display work.
@@ -61,7 +67,13 @@ First release.
   is saved. Clearing or replacing paint leaves the old files on disk.
 
 - Only tested in a browser harness that imitates Foundry's APIs, not yet in a running Foundry v13 or v14 server (see
-  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+  [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)). The concurrent-editing protocol is covered by unit tests only.
+- Clients running a module version before protocol 2 cannot interoperate with newer ones; their messages are dropped.
+- Edits of others' permanent marks appear on the GM's own screen once the Scene write lands. When the active GM
+  changes, already-sent requests waiting for the old GM can end unconfirmed. Temporary marks of offline authors cannot be edited
+  or cleared by others and stay until they expire. Only the newest 512 tombstones per scene are kept, so undoing a
+  much older deletion may report the mark as missing.
+- A text edit refused by the arbiter after the editor closed only shows a notice; the draft is not reopened.
 - Switching to a new zoom tier rebuilds the visible permanent-annotation tiles; a dense 512 px tile can take 15–30 ms to
   rasterise on the CPU, which shows as a brief hitch on that frame (the previous tier stays visible meanwhile).
 - Text uses the browser's fonts (Signika, then system CJK fonts); it is not editable after placing (erase and re-type).

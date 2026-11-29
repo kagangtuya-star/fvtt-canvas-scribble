@@ -30,13 +30,14 @@ const rateLimits = (pace = 1) => ({
 
 const isPreview = (t: Message["t"]) => t === "s" || t === "p" || t === "b" || t === "ms" || t === "mp";
 const pointLimiter = (limits: ReturnType<typeof rateLimits>, t: Message["t"]) =>
-  t === "e" || t === "me" || t === "U" ? limits.finalPoints : limits.points;
+  t === "e" || t === "me" || t === "w" || t === "a" ? limits.finalPoints : limits.points;
 
 interface QueuedMessage {
   msg: Message;
   size: number;
   cost: ReturnType<typeof messageCost>;
   onSent?: () => void;
+  shouldSend?: () => boolean;
 }
 
 /**
@@ -61,6 +62,8 @@ export class Net {
   scene = "";
   /** Debug log hook. */
   log: ((text: string, data?: unknown) => void) | null = null;
+  /** A known user sent a message of another protocol version (an outdated or newer client). */
+  onVersionMismatch: ((sender: FoundryUser, version: unknown) => void) | null = null;
 
   constructor(socket: SocketLike, users: { get(id: string): FoundryUser | undefined }, selfId: string) {
     this.#socket = socket;
@@ -74,7 +77,7 @@ export class Net {
     this.#handler = fn;
   }
 
-  send(msg: Outbound, scene = this.scene, onSent?: () => void): boolean {
+  send(msg: Outbound, scene = this.scene, onSent?: () => void, shouldSend?: () => boolean): boolean {
     if (!scene) return false;
     const full = { ...msg, v: PROTOCOL_VERSION, scene } as Message;
     let size = 0;
@@ -92,7 +95,7 @@ export class Net {
       onSent?.();
       return true;
     }
-    const next = { msg: full, size, cost: messageCost(full), onSent };
+    const next = { msg: full, size, cost: messageCost(full), onSent, shouldSend };
     if (!Number.isFinite(this.#wait(next, performance.now()))) {
       this.log?.("outbound message exceeds receiver burst budget, not sent", { t: full.t, size });
       return false;
@@ -117,6 +120,10 @@ export class Net {
     this.#outboundTimer = null;
     while (this.#outbound.length) {
       const next = this.#outbound[0]!;
+      if (next.shouldSend && !next.shouldSend()) {
+        this.#outbound.shift();
+        continue;
+      }
       const now = performance.now();
       const wait = this.#wait(next, now);
       if (wait > 0) {
@@ -154,7 +161,14 @@ export class Net {
     stats.socketInBytes += size;
     if (size > MAX_MESSAGE_CHARS) return this.#drop(senderId, "oversized");
     const msg = parseMessage(payload);
-    if (!msg) return this.#drop(senderId, "malformed");
+    if (!msg) {
+      const version = (payload as { v?: unknown } | null)?.v;
+      if (payload && typeof payload === "object" && version !== PROTOCOL_VERSION) {
+        this.onVersionMismatch?.(sender, version);
+        return this.#drop(senderId, `protocol version ${String(version)}`);
+      }
+      return this.#drop(senderId, "malformed");
+    }
     // Messages for other scenes still reach the handler: the active GM stores
     // permanent items for scenes it is not viewing.
     const [m, p, i] = messageCost(msg);

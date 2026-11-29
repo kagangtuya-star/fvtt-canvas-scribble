@@ -84,10 +84,11 @@ flags, optional text, `createdAt` / `expiresAt` (server time; `expiresAt: null` 
   invalidates these derived caches. Width changes do not change the font size; uniform scaling changes both.
   Optional `textRotation` is clockwise degrees around the text's first point (absent = zero). Shared text-local
   geometry drives rotated painting, editor placement, padded raster bounds, hit tests and selection quads.
-- The native textarea edits a local draft. Existing items keep their ids, authors and lifetimes; commits use one
-  history `update` and the existing `u` message/GM writer. Unchanged drafts do nothing, Escape cancels, and clearing
-  an existing text is an undoable delete. Stale/deleted/expired or unauthorized drafts are refused locally and kept
-  for copying. The renderer excludes the edited id from both sprites and tiles until editing ends.
+- The native textarea edits a local draft. Existing items keep their ids, authors and lifetimes; commits are one
+  conditional write (see [Concurrent edits](#concurrent-edits-and-history)) recorded as one history step. Unchanged
+  drafts do nothing, Escape cancels, and clearing an existing text is an undoable delete. Stale/deleted/expired or
+  unauthorized drafts are refused locally and kept for copying; a conflict reported later by the arbiter only shows a
+  notice. The renderer excludes the edited id from both sprites and tiles until editing ends.
   Text and Select both single-click to select/drag and double-click to edit. The selection frame also operates on
   local text drafts: borders move, corners scale proportionally, side handles reflow and the top handle rotates
   (Shift: 15°). Draft transforms never touch the store or network; text and geometry commit together. Text-containing
@@ -96,7 +97,8 @@ flags, optional text, `createdAt` / `expiresAt` (server time; `expiresAt: null` 
 
 ## Network
 
-Socket `module.canvas-scribble`, envelope `{ v, t, scene, … }` (`src/net/protocol.ts`):
+Socket `module.canvas-scribble`, envelope `{ v, t, scene, … }` (`src/net/protocol.ts`). The protocol version is 2;
+messages with another version are dropped and the user is told once that a peer runs an incompatible version.
 
 | `t`                       | Meaning                                                                                      |
 | ------------------------- | -------------------------------------------------------------------------------------------- |
@@ -105,12 +107,13 @@ Socket `module.canvas-scribble`, envelope `{ v, t, scene, … }` (`src/net/proto
 | `b`                       | up to 12 live `s`/`p` updates in one 33 ms batch; `s` can replace an existing live preview   |
 | `e`                       | final canonical item; `persist: true` asks the active GM to store it                         |
 | `x`                       | live item cancelled                                                                          |
-| `d`                       | items deleted                                                                                |
-| `u`                       | item replaced (partial erase, undo / redo of an erase, layer change)                         |
-| `U`                       | up to 50 items replaced at once (multi-selection transform, recolour, undo / redo of those)  |
-| `c`                       | tiered clear (`mine`, `screen`, `mapTemp`, `allTemp`, `minePermanent`, `permanent`, `layer`, `media`) |
+| `w`                       | up to 50 conditional write requests `{ opId, id, baseRevision, kind, payload }` to an arbiter |
+| `W`                       | the arbiter's per-request results `{ opId, id, ok, revision, reason? }` to the requester     |
+| `a`                       | a temporary mark's author publishes accepted versions and tombstones `[id, revision]`        |
+| `g`                       | the authenticated operator authorises an accepted temporary placement at one revision; also replayed on join |
+| `c`                       | clear wet media only (`scope: "media"`)                                                     |
 | `L`                       | upsert up to 50 layer / group nodes (create, rename, reorder, opacity, blend, mask, lock…)   |
-| `Ld`                      | delete up to 50 layer / group nodes with item disposition (`delete` or `move:<lid>`)         |
+| `Ld`                      | request that the active GM remove empty layer / group metadata; it replies with `W`         |
 | `q` / `r`                 | late joiner asks for temporary marks / a peer replies with its own                           |
 | `ms` / `mp` / `me` / `mu` | wet-media stroke start / points / end / undo                                                 |
 | `mq` / `mr`               | late joiner asks for wet-media strokes / a peer replays its own recent ones                  |
@@ -124,8 +127,43 @@ other clients in stages, but later undo or delete messages stay behind it in the
 
 **Permanent marks.** The author sends `e` with `persist`; the active GM validates, checks the budget and batches a Scene
 update (60 ms); every client then reads the flags (`updateScene`) and shows the mark from the tile cache. The GM's
-`SceneWriter` also knows items that are queued or being written, so a delete (for example an immediate undo) that
-arrives before the write lands is still applied.
+`SceneWriter` also knows items that are queued or being written, so a request that arrives before the write lands is
+decided against the newest state. Deleting writes a tombstone `flags.canvas-scribble.tombs.<id> = { r, a, t }`
+(revision, author, time; the newest 512 are kept). `e` / `s` never recreate a tombstoned id.
+
+### Concurrent edits and history
+
+Every change to an existing mark — move, transform, recolour, partial erase, text, layer move or mask change, delete,
+clear, layer deletion, undo and redo — goes through one path (`#edit` / `#submit` in `session.ts`): a
+request `{ opId, id, baseRevision, kind: update | delete | restore, payload }` sent to the mark's **arbiter**.
+
+- The active GM arbitrates permanent marks, reading `SceneWriter`'s queued, in-flight and stored state. The author's
+  client arbitrates its temporary marks, so authors keep editing them without a GM. When the author is offline, a
+  manager's edit of their temporary mark returns `unavailable`. The GM's and the author's own edits use the same
+  arbitration locally.
+- The arbiter re-checks permission, ownership, layer locks and budgets against the authenticated sender, accepts only
+  a request whose `baseRevision` equals the current revision (or, for `restore`, the tombstone's revision) and
+  assigns the next revision. The first valid request wins; later ones get `conflict` with the current revision.
+  Results are de-duplicated by `opId`. A permanent result is sent only after the Scene write succeeded (`failed`
+  otherwise); a temporary one is published with `a` at once. Results only count from the user the request went to,
+  and known versions and tombstones prevent a late `W`, Scene update or `a` copy from stepping back.
+  The receipt timer starts when a request leaves the send queue. A missing receipt triggers a retry with the
+  same `opId`; an authenticated later answer can still settle an unconfirmed operation locally.
+- The author remains responsible for temporary `a` / `r` snapshots. When a manager can write to a layer the author
+  cannot, the manager's separate `g` authorises that placement without giving the author write permission there.
+  Receivers can process the snapshot and its authorisation in either order.
+- Edits show at once in a display overlay (`core/display.ts`) over the store; previews (drag, text, partial eraser)
+  live there too. A refusal, cancel or failure only drops the overlay — the gesture-start snapshot is never written
+  back. A second own edit built on a pending preview of the same base continues from the confirmed revision.
+- History (`core/history.ts`) stores per object the before / after content and each side's last confirmed revision.
+  Undo and redo are new conditional writes, serialized behind pending edits; only accepted objects move to the other
+  stack, and a refused step is dropped. After an accepted step the neighbouring command's expected revision moves to
+  the new revision only when it was exactly the revision just replaced (the local confirmed chain), so
+  v0 → v1 → v2, undo → v3 (v1 content), undo → v4 (v0 content) works, while a remote edit in between makes undo
+  report a conflict instead of rebasing.
+- Clear uses the requester's confirmed snapshot. Layer removal applies explicit item changes first and removes
+  metadata only after those changes are accepted and the GM checks for remaining occupants. Conflicts leave the
+  layer in place; accepted item changes are still undoable. Temporary marks of offline authors stay until they expire.
 
 ## Drawing aids
 
@@ -149,7 +187,7 @@ validated by `assist/guides-model.ts`, debounced writes, newest 40 scenes).
   screen units around the viewport centre) conjugated into each item's anchor space. `transformItem` maps points,
   per-point and nib angles, size (√|det|), erase masks and text; rectangles and ellipses stay native when the
   transform keeps them axis-aligned and otherwise become closed polygons. Items being dragged are drawn as sprites
-  (renderer transient set) and committed once as a single undoable update (`u` or chunked `U`). Committed geometry
+  (renderer transient set) and committed once as a single undoable conditional write (chunked `w`). Committed geometry
   uses the same validation locally and remotely; items the user may no longer modify or that would leave the scene
   extent are restored.
 

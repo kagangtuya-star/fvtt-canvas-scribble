@@ -5,6 +5,7 @@ import { MODULE_ID } from "../src/constants.ts";
 import { quantizePoints } from "../src/core/codec.ts";
 import { sanitizeItem, toWire } from "../src/core/sanitize.ts";
 import { ScreenSpace } from "../src/core/space.ts";
+import { PROTOCOL_VERSION } from "../src/net/protocol.ts";
 import { cleanText, layoutText, textQuad, textToWorld } from "../src/core/text-layout.ts";
 import { itemBounds } from "../src/core/store.ts";
 import { hitItem } from "../src/tools/hit.ts";
@@ -201,12 +202,14 @@ describe("text editing session", () => {
     for (const key of ["id", "author", "createdAt", "expiresAt", "layer", "anchor"] as const)
       assert.deepEqual(next[key], item[key]);
     assert.equal(next.revision, 1);
-    assert.equal(sent[0]?.t, "u");
-    session.undo();
+    assert.equal(sent[0]?.t, "a");
+    assert.equal(session.undo(), true);
     assert.equal(session.store.get(item.id)?.item.text, item.text);
     assert.equal(session.store.get(item.id)?.item.textWidth, undefined);
-    session.redo();
+    assert.equal(session.store.get(item.id)?.item.revision, 2);
+    assert.equal(session.redo(), true);
     assert.equal(session.store.get(item.id)?.item.textWidth, 60);
+    assert.equal(session.store.get(item.id)?.item.revision, 3);
     session.selectedId = item.id;
     assert.equal(session.resetTextWidth(), true);
     assert.equal(session.store.get(item.id)?.item.textWidth, undefined);
@@ -302,9 +305,16 @@ describe("text editing session", () => {
     assert.equal(session.history.size.undo, 1);
     assert.equal(session.store.get(item.id)!.item.text, "新内容");
     assert.deepEqual(session.store.get(item.id)!.item.points, draft.points);
-    session.undo();
-    assert.deepEqual(session.store.get(item.id)!.item, item);
-    session.redo();
+    assert.equal(session.undo(), true);
+    const undone = session.store.get(item.id)!.item;
+    assert.deepEqual(
+      { ...undone, revision: item.revision, points: item.points },
+      item,
+      "undo restores the content as a new revision",
+    );
+    assert.deepEqual(undone.points, quantizePoints(item.points));
+    assert.equal(undone.revision, item.revision + 2);
+    assert.equal(session.redo(), true);
     assert.deepEqual(session.store.get(item.id)!.item.points, draft.points);
   });
 
@@ -343,9 +353,10 @@ describe("text editing session", () => {
     const frame = session.selectionFrame()!;
     assert.ok(Math.abs(frame.quad[1]!.x - frame.quad[0]!.x) < 0.001);
     assert.ok(frame.quad[1]!.y > frame.quad[0]!.y);
-    assert.equal(sent[0]?.item.textRotation, 90);
-    session.undo();
-    assert.deepEqual(session.store.get(item.id)!.item, item);
+    assert.equal(sent[0]?.t, "a");
+    assert.equal(sent[0]?.items[0].textRotation, 90);
+    assert.equal(session.undo(), true);
+    assert.equal(session.store.get(item.id)!.item.textRotation, item.textRotation);
   });
 
   it("reflows rotated text along its local axis with the opposite top edge fixed", (t) => {
@@ -443,13 +454,21 @@ describe("text editing session", () => {
       revision: 1,
       author: BOB,
     });
-    deliver({ v: 1, t: "u", scene: SCENE, item: changed }, ALICE);
+    deliver({ v: PROTOCOL_VERSION, t: "a", scene: SCENE, items: [changed], gone: [] }, ALICE);
     assert.equal(session.store.get(item.id)?.item.text, "remote\n中文");
     assert.equal(session.store.get(item.id)?.item.textWidth, 30);
     assert.equal(session.store.get(item.id)?.item.textRotation, 35);
     assert.equal(session.store.get(item.id)?.item.author, ALICE);
-    deliver({ v: 1, t: "u", scene: SCENE, item: { ...changed, text: "forged", revision: 2 } }, BOB);
+    deliver(
+      { v: PROTOCOL_VERSION, t: "a", scene: SCENE, items: [{ ...changed, text: "forged", revision: 2 }], gone: [] },
+      BOB,
+    );
     assert.equal(session.store.get(item.id)?.item.text, "remote\n中文");
+    deliver(
+      { v: PROTOCOL_VERSION, t: "a", scene: SCENE, items: [{ ...changed, text: "stale", revision: 1 }], gone: [] },
+      ALICE,
+    );
+    assert.equal(session.store.get(item.id)?.item.text, "remote\n中文", "a late copy does not roll back");
   });
 
   it("keeps the original and history when the GM refuses an edit over the storage budget", (t) => {

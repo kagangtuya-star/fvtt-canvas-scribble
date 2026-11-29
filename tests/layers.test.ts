@@ -459,22 +459,19 @@ describe("layer protocol, persistence & history", () => {
     delete G.game;
   });
 
-  it("parses L, Ld and c(layer) messages and rejects malformed payloads", () => {
+  it("parses layer metadata messages and rejects legacy unconditional item writes", () => {
     const env = (m: Record<string, unknown>) => ({ v: PROTOCOL_VERSION, scene: SCENE, ...m });
     const lMsg = parseMessage(env({ t: "L", layers: [makeNode({ id: "LayerProto000001" })] }));
     assert.ok(lMsg && lMsg.t === "L");
     assert.deepEqual(messageCost(lMsg), [1, 0, 1]);
 
-    const ldDel = parseMessage(env({ t: "Ld", ids: ["LayerProto000001"], items: "delete" }));
+    const removal = { t: "Ld", ids: ["LayerProto000001"], opId: "ld1", to: GM };
+    const ldDel = parseMessage(env(removal));
     assert.ok(ldDel && ldDel.t === "Ld");
-    const ldMove = parseMessage(env({ t: "Ld", ids: ["LayerProto000001"], items: `move:${BASE_LAYER_ID.above}` }));
-    assert.ok(ldMove && ldMove.t === "Ld");
-    assert.equal(parseMessage(env({ t: "Ld", ids: ["LayerProto000001"], items: "nuke" })), null);
-    assert.equal(parseMessage(env({ t: "Ld", ids: [], items: "delete" })), null);
-
-    const cLayer = parseMessage(env({ t: "c", scope: "layer", lid: "LayerProto000001" }));
-    assert.ok(cLayer && cLayer.t === "c" && cLayer.lid === "LayerProto000001");
-    assert.equal(parseMessage(env({ t: "c", scope: "layer" })), null, "clear layer requires lid");
+    assert.equal(parseMessage(env({ ...removal, ids: [] })), null);
+    assert.equal(parseMessage(env({ ...removal, to: undefined })), null);
+    assert.equal(parseMessage(env({ t: "Ld", ids: removal.ids, items: "delete" })), null);
+    assert.equal(parseMessage(env({ t: "c", scope: "layer", lid: "LayerProto000001" })), null);
   });
 
   it("round-trips item lid, role, atop and mop through sanitizeItem", () => {
@@ -590,12 +587,20 @@ describe("layer protocol, persistence & history", () => {
     const items = new Map<string, ScribbleItem>();
     const layers = new Map<string, LayerNode>();
     const exec: HistoryExecutor = {
-      restore: (list) => list.forEach((i) => items.set(i.id, i)),
-      remove: (list) => list.forEach((i) => items.delete(i.id)),
-      replace: (list) => list.forEach((i) => items.set(i.id, i)),
+      items: (changes, undo, done) => {
+        for (const c of changes) {
+          const target = undo ? c.before : c.after;
+          if (target) items.set(c.id, target);
+          else items.delete(c.id);
+        }
+        done(new Map(changes.map((c) => [c.id, (undo ? c.afterRev : c.beforeRev) + 1])));
+      },
       usable: () => true,
       restoreLayers: (list) => list.forEach((n) => layers.set(n.id, n)),
-      removeLayers: (ids) => ids.forEach((id) => layers.delete(id)),
+      removeLayers: (ids, done) => {
+        ids.forEach((id) => layers.delete(id));
+        done(true);
+      },
       layersUsable: () => true,
     };
     const h = new History();
@@ -829,8 +834,11 @@ describe("Session layer operations & forged message security", () => {
       const copyItems = [...session.store.values()].filter((e) => e.item.lid === copy.id);
       assert.equal(copyItems.length, 2, "copied normal item + mask item");
 
-      // Undo duplicate removes both copied layer and copied items.
-      session.undo();
+      // Undo duplicate removes both copied layer and copied items; the permanent copies are
+      // confirmed (and the layer removed after them) once the Scene write lands.
+      await session.writer.drain();
+      assert.equal(session.undo(), true);
+      await session.writer.drain();
       assert.ok(!session.layers.has(copy.id));
       assert.equal([...session.store.values()].filter((e) => e.item.lid === copy.id).length, 0);
 
@@ -842,11 +850,14 @@ describe("Session layer operations & forged message security", () => {
       // Reorder l2 right above base layer so mergeDown target is base layer.
       session.reorderLayer(l2.id, { parent: null, plane: "above", belowId: BASE_LAYER_ID.above, aboveId: l1.id });
       assert.equal(session.mergeLayerDown(l2.id), true);
+      await session.writer.drain();
       assert.ok(!session.layers.has(l2.id));
       assert.equal(session.store.get(item2.id)?.item.lid, undefined, "merged into base layer (omitted lid)");
-      session.undo();
+      assert.equal(session.undo(), true);
+      await session.writer.drain();
       assert.equal(session.store.get(item2.id)?.item.lid, l2.id);
-      session.redo();
+      assert.equal(session.redo(), true);
+      await session.writer.drain();
       assert.ok(!session.layers.has(l2.id));
       assert.equal(session.store.get(item2.id)?.item.lid, undefined);
 
@@ -916,7 +927,7 @@ describe("Session layer operations & forged message security", () => {
     }
   });
 
-  it("handles layer removal before pending writes commit, including off-scene in-flight writes", async () => {
+  it("refuses to remove layers occupied by pending and off-scene in-flight writes", async () => {
     const { session, wire, scene, cleanup } = setupSession(GM);
     const env = (msg: Record<string, unknown>) => ({ v: PROTOCOL_VERSION, scene: SCENE, ...msg });
     let release = () => {};
@@ -929,7 +940,7 @@ describe("Session layer operations & forged message security", () => {
       const writing = makeItem({ author: BOB, expiresAt: null, lid: moved.id });
       wire.deliver(env({ t: "e", item: toWire(pending), persist: true }), BOB);
       assert.ok(session.writer.queued(scene, pending.id));
-      wire.deliver(env({ t: "Ld", ids: [deleted.id], items: "delete" }), "Assistant000001");
+      wire.deliver(env({ t: "Ld", ids: [deleted.id], to: GM, opId: "DeletePending001" }), "Assistant000001");
 
       let started = () => {};
       const startedPromise = new Promise<void>((resolve) => (started = resolve));
@@ -944,14 +955,13 @@ describe("Session layer operations & forged message security", () => {
       flush = session.writer.drain();
       await startedPromise;
       session.detach();
-      wire.deliver(env({ t: "Ld", ids: [moved.id], items: `move:${BASE_LAYER_ID.above}` }), "Assistant000001");
+      wire.deliver(env({ t: "Ld", ids: [moved.id], to: GM, opId: "MoveInFlight0001" }), "Assistant000001");
       release();
       await session.writer.drain();
-      assert.equal(rawItems(scene)[pending.id], undefined);
-      assert.ok(rawItems(scene)[writing.id]);
-      assert.equal((rawItems(scene)[writing.id] as ScribbleItem).lid, undefined);
-      assert.equal(rawLayers(scene)[deleted.id], undefined);
-      assert.equal(rawLayers(scene)[moved.id], undefined);
+      assert.equal((rawItems(scene)[pending.id] as ScribbleItem).lid, deleted.id);
+      assert.equal((rawItems(scene)[writing.id] as ScribbleItem).lid, moved.id);
+      assert.ok(rawLayers(scene)[deleted.id]);
+      assert.ok(rawLayers(scene)[moved.id]);
     } finally {
       release();
       await flush;

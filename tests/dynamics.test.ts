@@ -29,7 +29,7 @@ import { sanitizeItem, toWire } from "../src/core/sanitize.ts";
 import { MapSpace } from "../src/core/space.ts";
 import { itemBounds } from "../src/core/store.ts";
 import type { DynamicsSpec, DynTargetSpec, ScribbleItem } from "../src/core/types.ts";
-import { parseMessage } from "../src/net/protocol.ts";
+import { PROTOCOL_VERSION, parseMessage } from "../src/net/protocol.ts";
 import { DEFAULT_PREFS, normalizePrefs } from "../src/state/prefs.ts";
 import { FreehandGesture } from "../src/tools/gestures.ts";
 import type { ToolHost } from "../src/tools/gestures.ts";
@@ -299,7 +299,7 @@ describe("dynamics channels", () => {
   });
 
   it("accepts channel deltas in live point updates", () => {
-    const base = { v: 1, scene: SCENE, t: "p", id: "Item000000000001", from: 0, pts: "1AA" };
+    const base = { v: PROTOCOL_VERSION, scene: SCENE, t: "p", id: "Item000000000001", from: 0, pts: "1AA" };
     assert.ok(parseMessage({ ...base, tl: "1AA", sp: "1AA" }));
     assert.equal(parseMessage({ ...base, tl: 5 }), null);
   });

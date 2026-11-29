@@ -13,7 +13,7 @@ import type { Pt } from "../src/core/matrix.ts";
 import { ScreenSpace } from "../src/core/space.ts";
 import { itemBounds } from "../src/core/store.ts";
 import type { Entry } from "../src/core/store.ts";
-import { MAX_UPDATE_BATCH, messageCost, parseMessage } from "../src/net/protocol.ts";
+import { MAX_UPDATE_BATCH, PROTOCOL_VERSION, messageCost, parseMessage } from "../src/net/protocol.ts";
 import { Session } from "../src/session.ts";
 import { DEFAULT_PREFS, normalizePrefs } from "../src/state/prefs.ts";
 import { regionHit } from "../src/tools/lasso.ts";
@@ -303,16 +303,41 @@ describe("prefs migration", () => {
   });
 });
 
-describe("batch update protocol", () => {
-  it("parses U messages within limits and charges their points", () => {
-    const item = { id: "a", points: "x".repeat(60) };
-    const msg = parseMessage({ v: 1, t: "U", scene: SCENE, items: [item, item] })!;
-    assert.equal(msg.t, "U");
+describe("batch write protocol", () => {
+  const v = PROTOCOL_VERSION;
+  it("parses applied batches within limits and charges their points", () => {
+    const item = { id: "a", revision: 1, points: "x".repeat(60) };
+    const msg = parseMessage({ v, t: "a", scene: SCENE, items: [item, item], gone: [] })!;
+    assert.equal(msg.t, "a");
     assert.deepEqual(messageCost(msg), [1, 20, 1]);
-    assert.equal(parseMessage({ v: 1, t: "U", scene: SCENE, items: [] }), null);
-    assert.equal(parseMessage({ v: 1, t: "U", scene: SCENE, items: [1] }), null);
+    assert.equal(parseMessage({ v, t: "a", scene: SCENE, items: [], gone: [] }), null);
+    assert.equal(parseMessage({ v, t: "a", scene: SCENE, items: [1], gone: [] }), null);
     const many = Array.from({ length: MAX_UPDATE_BATCH + 1 }, () => item);
-    assert.equal(parseMessage({ v: 1, t: "U", scene: SCENE, items: many }), null);
+    assert.equal(parseMessage({ v, t: "a", scene: SCENE, items: many, gone: [] }), null);
+  });
+
+  it("parses write requests and charges their payload points", () => {
+    const op = (over = {}) => ({
+      opId: "op1",
+      id: "a",
+      baseRevision: 3,
+      kind: "update",
+      payload: { id: "a", points: "x".repeat(60) },
+      ...over,
+    });
+    const msg = parseMessage({ v, t: "w", scene: SCENE, to: GM, ops: [op(), op({ opId: "op2" })] })!;
+    assert.equal(msg.t, "w");
+    assert.deepEqual(messageCost(msg), [1, 20, 1]);
+    assert.ok(parseMessage({ v, t: "w", scene: SCENE, to: GM, ops: [op({ kind: "delete", payload: undefined })] }));
+    for (const bad of [
+      op({ kind: "erase" }),
+      op({ baseRevision: 1.5 }),
+      op({ payload: { id: "b" } }),
+      op({ kind: "delete" }),
+      op({ kind: "restore", payload: undefined }),
+    ])
+      assert.equal(parseMessage({ v, t: "w", scene: SCENE, to: GM, ops: [bad] }), null, JSON.stringify(bad));
+    assert.equal(parseMessage({ v, t: "w", scene: SCENE, to: GM, ops: [] }), null);
   });
 });
 
@@ -421,7 +446,7 @@ const point = (x: number, y: number, time = 0) => ({ cx: x, cy: y, time, pressur
 const mods = { shift: false, alt: false, ctrl: false };
 
 describe("multi-selection session", () => {
-  it("marquee-selects, transforms every item in one U message and undoes them together", (t) => {
+  it("marquee-selects, transforms every item in one applied batch and undoes them together", (t) => {
     const { session, sent, mk } = setup(t);
     const a = mk("itemAaaaaaaa1", 100, 100);
     const b = mk("itemBbbbbbbb2", 200, 150);
@@ -434,16 +459,20 @@ describe("multi-selection session", () => {
 
     sent.length = 0;
     assert.equal(session.flipSelection("h"), true);
-    const batch = sent.filter((m) => m.t === "U");
+    const batch = sent.filter((m) => m.t === "a");
     assert.equal(batch.length, 1);
     assert.equal(batch[0]!.items.length, 2);
     const flippedA = session.store.get(a.id)!.item;
     assert.notDeepEqual(flippedA.points, a.points);
     assert.equal(flippedA.revision, a.revision + 1);
 
-    session.undo();
-    assert.deepEqual(session.store.get(a.id)!.item.points, a.points);
-    assert.deepEqual(session.store.get(b.id)!.item.points, b.points);
+    assert.equal(session.undo(), true);
+    // The arbiter stores the wire form, so pressure comes back quantised.
+    const rounded = (points: number[]) => points.map((v) => Math.round(v * 100) / 100);
+    const undone = session.store.get(a.id)!.item;
+    assert.deepEqual(rounded(undone.points), rounded(a.points));
+    assert.equal(undone.revision, a.revision + 2, "undo writes a new revision");
+    assert.deepEqual(rounded(session.store.get(b.id)!.item.points), rounded(b.points));
   });
 
   it("adds with Shift, removes with Ctrl and refuses another player's marks", (t) => {
@@ -496,7 +525,7 @@ describe("multi-selection session", () => {
     assert.equal(session.recolorSelected("#00ff00"), true);
     relay();
     assert.ok(seen.size > 0 && seen.size < items.length, "the operation must exceed the burst budget");
-    assert.equal(session.undo()?.type, "update");
+    assert.equal(session.undo(), true);
     for (let i = 0; i < 200; i++) {
       t.mock.timers.tick(1000);
       relay();
@@ -522,9 +551,11 @@ describe("multi-selection session", () => {
     const scaled = session.store.get(item.id)!.item;
     assert.equal(scaled.size, 400);
     assert.deepEqual(peer.store.get(item.id)!.item, scaled);
-    assert.equal(session.undo()?.type, "update");
-    assert.equal(session.redo()?.type, "update");
-    assert.deepEqual(session.store.get(item.id)!.item, scaled);
+    assert.equal(session.undo(), true);
+    assert.equal(session.redo(), true);
+    const redone = session.store.get(item.id)!.item;
+    assert.deepEqual({ ...redone, revision: scaled.revision }, scaled);
+    assert.equal(redone.revision, scaled.revision + 2);
   });
 
   it("keeps the wrap handle and frame on the resized text during and after a drag", (t) => {
@@ -563,9 +594,10 @@ describe("multi-selection session", () => {
     session.pointerUp(point(x, y), mods);
     assert.equal(session.startTransformHandle("se", x, y), true);
     session.pointerMove([point(x + 50, y + 50)], mods);
-    assert.notEqual(session.store.get(item.id)!.item, item);
+    assert.notEqual(session.display.get(item.id)!.item, item);
+    assert.equal(session.store.get(item.id)!.item, item, "the preview stays out of the store");
     session.pointerUp(point(x, y), mods);
-    assert.equal(session.store.get(item.id)!.item, item);
+    assert.equal(session.display.get(item.id)!.item, item);
     assert.equal(session.history.canUndo, false);
     assert.equal(sent.length, 0);
   });
