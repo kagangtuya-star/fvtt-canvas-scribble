@@ -216,7 +216,7 @@ export class Net {
 export class LiveSender {
   readonly #net: Net;
   readonly #sent = new Map<string, ScribbleItem>();
-  readonly #dirty = new Map<string, ScribbleItem>();
+  readonly #dirty = new Map<string, { item: ScribbleItem; from?: number }>();
   #timer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(net: Net) {
@@ -229,9 +229,11 @@ export class LiveSender {
   }
 
   /** Schedule changes for this item and its companions in one preview batch. */
-  push(item: ScribbleItem): void {
+  push(item: ScribbleItem, from?: number): void {
     if (!this.#sent.has(item.id)) return;
-    this.#dirty.set(item.id, item);
+    const waiting = this.#dirty.get(item.id);
+    if (waiting) from = from === undefined || waiting.from === undefined ? undefined : Math.min(from, waiting.from);
+    this.#dirty.set(item.id, { item, from });
     if (this.#timer !== null) return;
     this.#timer = setTimeout(() => {
       this.#timer = null;
@@ -248,9 +250,9 @@ export class LiveSender {
       batch = [];
       size = 128;
     };
-    for (const [id, item] of this.#dirty) {
+    for (const [id, { item, from }] of this.#dirty) {
       const previous = this.#sent.get(id)!;
-      const update = this.#previewUpdate(previous, item);
+      const update = this.#previewUpdate(previous, item, from);
       if (!update) continue;
       this.#sent.set(id, item);
       const chars = JSON.stringify(update).length + 1;
@@ -262,7 +264,7 @@ export class LiveSender {
     send();
   }
 
-  #previewUpdate(previous: ScribbleItem, item: ScribbleItem): LiveUpdate | null {
+  #previewUpdate(previous: ScribbleItem, item: ScribbleItem, from = 0): LiveUpdate | null {
     if (
       previous.kind !== item.kind ||
       previous.tool !== item.tool ||
@@ -273,7 +275,7 @@ export class LiveSender {
       return { t: "s", item: toWire(item) };
     const a = previous.points;
     const b = item.points;
-    let i = 0;
+    let i = Math.min(from * 3, a.length, b.length);
     while (
       i < Math.min(a.length, b.length) &&
       a[i] === b[i] &&

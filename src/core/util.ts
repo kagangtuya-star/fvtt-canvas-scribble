@@ -19,16 +19,30 @@ export function hashString(text: string): number {
   return h >>> 0;
 }
 
+/** Snapshotable mulberry32 PRNG; identical sequences on every client. */
+export interface SeededRng {
+  state: number;
+  next(): number;
+}
+
+export function createRng(seed: number): SeededRng {
+  const r: SeededRng = {
+    state: seed >>> 0,
+    next(): number {
+      r.state = (r.state + 0x6d2b79f5) >>> 0;
+      let t = r.state;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    },
+  };
+  return r;
+}
+
 /** Small, fast seeded PRNG (mulberry32); identical sequences on every client. */
 export function rng(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+  const r = createRng(seed);
+  return () => r.next();
 }
 
 export const clamp = (v: number, min: number, max: number): number => Math.min(max, Math.max(min, v));

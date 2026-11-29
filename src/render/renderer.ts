@@ -1,10 +1,11 @@
+import { liveStrokeDirtyBounds } from "../brush/incremental.ts";
 import type { StoreView } from "../core/display.ts";
 import type { Bounds } from "../core/geometry.ts";
 import { BASE_LAYER_ID, sanitizeTree } from "../core/layers.ts";
 import type { LayerBlend, LayerTree } from "../core/layers.ts";
 import { lifeAlpha } from "../core/lifetime.ts";
 import type { MapSpace, ScreenSpace, Viewport } from "../core/space.ts";
-import { compareEntries } from "../core/store.ts";
+import { compareEntries, liveChangeFrom } from "../core/store.ts";
 import type { Entry, ItemStore, StoreEvent } from "../core/store.ts";
 import type { MapLayer, ScribbleItem } from "../core/types.ts";
 import { compilePlane, segmentSignature } from "./compose.ts";
@@ -15,7 +16,7 @@ import { buildSegment, PassSegment } from "./segments.ts";
 import type { RenderSegment, SegmentContext } from "./segments.ts";
 import { SpriteSet } from "./sprites.ts";
 import { stats } from "./stats.ts";
-import { TextureBudget, tierFor } from "./tiles.ts";
+import { MIN_TIER, TextureBudget, tierFor } from "./tiles.ts";
 import type { TileFrame } from "./tiles.ts";
 
 /**
@@ -333,15 +334,25 @@ class PlaneView {
       return;
     }
 
+    let liveDirty: Bounds | null | undefined;
     this.#dirtyCompile = true;
     for (const seg of this.#allSegments()) {
-      if (prev) {
-        if (changedLayer && this.#inSegment(seg, prev)) seg.remove(id);
-        if (this.#inProgram(seg, prev)) seg.invalidateItem(prev.entry.bounds);
+      const prevInProg = prev ? this.#inProgram(seg, prev) : false;
+      const nextInProg = this.#inProgram(seg, rec);
+      if (prev && changedLayer && this.#inSegment(seg, prev)) seg.remove(id);
+      if (prev && !changedLayer && prevInProg && nextInProg && prev.entry.state === "live" && entry.state === "live") {
+        if (liveDirty === undefined)
+          liveDirty = liveStrokeDirtyBounds(prev.entry.item, entry.item, liveChangeFrom(prev.entry, entry), MIN_TIER);
+        if (liveDirty) {
+          if (!isMask) seg.put(entry, transient);
+          seg.invalidateItem(liveDirty);
+          continue;
+        }
       }
+      if (prev && prevInProg) seg.invalidateItem(prev.entry.bounds);
       if (!this.#inSegment(seg, rec)) continue;
       if (!isMask) seg.put(entry, transient);
-      if (this.#inProgram(seg, rec)) {
+      if (nextInProg) {
         const append = !prev && !isMask && entry.state === "stored" && !transient ? entry : undefined;
         seg.invalidateItem(entry.bounds, append, lid);
       }

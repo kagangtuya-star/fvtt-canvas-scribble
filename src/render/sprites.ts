@@ -1,8 +1,11 @@
+import { LiveStrokeCache, supportsIncrementalLive } from "../brush/incremental.ts";
+import type { LiveStrokeStats } from "../brush/incremental.ts";
 import { effectiveBlend, paintItemLayer } from "../brush/paint.ts";
+import type { View } from "../brush/paint.ts";
 import { boundsIntersect } from "../core/geometry.ts";
 import type { Bounds } from "../core/geometry.ts";
 import { lifeAlpha } from "../core/lifetime.ts";
-import { compareEntries } from "../core/store.ts";
+import { compareEntries, liveChangeFrom } from "../core/store.ts";
 import type { Entry } from "../core/store.ts";
 import { pixiBlendMode } from "../foundry/compat.ts";
 import { CanvasTexture } from "./canvas-texture.ts";
@@ -21,6 +24,19 @@ const MAX_EDGE = 4096;
 const MAX_AREA = 4096 * 2048;
 /** Live strokes grow; their canvas is allocated in steps to avoid a reallocation per pointer move. */
 const LIVE_STEP = 256;
+const LIVE_SCALE_STEP = Math.SQRT1_2;
+
+function fitsLiveCanvas(w: number, h: number): boolean {
+  return w <= MAX_EDGE + 2 * PAD && h <= MAX_EDGE + 2 * PAD && w * h <= MAX_AREA;
+}
+
+function liveDimensions(b: Bounds, scale: number): { ox: number; oy: number; w: number; h: number } {
+  const ox = Math.ceil(PAD - b[0] * scale);
+  const oy = Math.ceil(PAD - b[1] * scale);
+  const w = Math.ceil((Math.ceil(b[2] * scale + ox) + PAD) / LIVE_STEP) * LIVE_STEP;
+  const h = Math.ceil((Math.ceil(b[3] * scale + oy) + PAD) / LIVE_STEP) * LIVE_STEP;
+  return { ox, oy, w, h };
+}
 
 export interface ItemSprite {
   entry: Entry;
@@ -32,6 +48,12 @@ export interface ItemSprite {
   dirty: boolean;
   /** Being replaced by a cache tile: removed after the tiles' next frame. */
   retiring: boolean;
+  /** Incremental live-stroke renderer & prefix cache (allocated only while live). */
+  liveCache: LiveStrokeCache | null;
+  /** World-to-canvas transform of the active live texture. */
+  liveView: View | null;
+  /** Earliest changed point across all store updates since the last raster. */
+  liveFrom?: number;
 }
 
 export interface SpriteFrame {
@@ -112,10 +134,22 @@ export class SpriteSet {
     return this.#sprites.has(id);
   }
 
+  /** Latest incremental/full raster stats for a live sprite (testing & telemetry). */
+  liveStats(id: string): LiveStrokeStats | null {
+    return this.#sprites.get(id)?.liveCache?.lastStats ?? null;
+  }
+
   put(entry: Entry): void {
     const current = this.#sprites.get(entry.item.id);
     if (current) {
       if (compareEntries(entry, current.entry) !== 0) this.#orderDirty = true;
+      if (entry.state !== "live") this.#releaseLiveCache(current);
+      const from = liveChangeFrom(current.entry, entry);
+      current.liveFrom = current.dirty
+        ? from === undefined || current.liveFrom === undefined
+          ? undefined
+          : Math.min(from, current.liveFrom)
+        : from;
       current.entry = entry;
       current.dirty = true;
       current.retiring = false;
@@ -129,6 +163,8 @@ export class SpriteSet {
       order: 0,
       dirty: true,
       retiring: false,
+      liveCache: null,
+      liveView: null,
     });
     this.#orderDirty = true;
     stats.itemSprites++;
@@ -137,7 +173,10 @@ export class SpriteSet {
   /** Keep showing the sprite until {@link dropRetired} (hand-over to the tile cache). */
   retire(id: string): void {
     const s = this.#sprites.get(id);
-    if (s) s.retiring = true;
+    if (s) {
+      s.retiring = true;
+      this.#releaseLiveCache(s);
+    }
   }
 
   dropRetired(): void {
@@ -152,7 +191,14 @@ export class SpriteSet {
     stats.itemSprites--;
   }
 
+  #releaseLiveCache(s: ItemSprite): void {
+    s.liveCache?.destroy();
+    s.liveCache = null;
+    s.liveView = null;
+  }
+
   #releaseRaster(s: ItemSprite): void {
+    this.#releaseLiveCache(s);
     if (s.sprite && !s.sprite.destroyed) {
       s.sprite.parent?.removeChild(s.sprite);
       s.sprite.destroy();
@@ -213,6 +259,11 @@ export class SpriteSet {
   #raster(s: ItemSprite, target: number): void {
     const { item, state, bounds: b } = s.entry;
     const live = state === "live";
+    const paintItem =
+      item.role === "mask"
+        ? { ...item, color: item.style.mop === "hide" ? "#e0483e" : "#4caf6a", style: { ...item.style, halo: false } }
+        : item;
+    const cov = item.role !== "mask" ? (this.clipFor?.(s.entry) ?? null) : null;
     const bw = Math.max(1e-3, b[2] - b[0]);
     const bh = Math.max(1e-3, b[3] - b[1]);
     let scale = target;
@@ -223,30 +274,80 @@ export class SpriteSet {
       Math.sqrt(MAX_AREA / (bw * bh * scale * scale)),
     );
     scale *= k;
-    let w = Math.ceil(bw * scale) + 2 * PAD;
-    let h = Math.ceil(bh * scale) + 2 * PAD;
-    if (live) {
-      w = Math.min(MAX_EDGE + 2 * PAD, Math.ceil(w / LIVE_STEP) * LIVE_STEP);
-      h = Math.min(MAX_EDGE + 2 * PAD, Math.ceil(h / LIVE_STEP) * LIVE_STEP);
-    }
 
-    if (!s.tex) s.tex = new CanvasTexture(w, h);
-    else if (live && s.tex.width >= w && s.tex.height >= h && s.tex.width * s.tex.height <= 4 * w * h) s.tex.clear();
-    else s.tex.resize(w, h);
+    let view: View;
+    if (live && !s.retiring && !cov && supportsIncrementalLive(paintItem)) {
+      // Keep density constant while a stroke grows. Step down with headroom when a
+      // limit is reached instead of rebuilding at a slightly different scale every frame.
+      const sameTarget = s.scale === target && s.liveView;
+      scale = sameTarget ? Math.min(target, sameTarget.scale) : target;
+      let dims = liveDimensions(b, scale);
+      while (!fitsLiveCanvas(dims.w, dims.h)) {
+        scale *= LIVE_SCALE_STEP;
+        dims = liveDimensions(b, scale);
+      }
+      let reused = false;
+      if (s.tex && s.liveCache && s.liveView && s.liveView.scale === scale) {
+        const oldView = s.liveView;
+        const leftPx = b[0] * scale + oldView.ox;
+        const topPx = b[1] * scale + oldView.oy;
+        const rightPx = b[2] * scale + oldView.ox;
+        const bottomPx = b[3] * scale + oldView.oy;
+        if (leftPx >= PAD && topPx >= PAD && rightPx <= s.tex.width - PAD && bottomPx <= s.tex.height - PAD) {
+          view = oldView;
+          reused = true;
+        } else {
+          const shiftX = leftPx < PAD ? Math.ceil((PAD - leftPx) / LIVE_STEP) * LIVE_STEP : 0;
+          const shiftY = topPx < PAD ? Math.ceil((PAD - topPx) / LIVE_STEP) * LIVE_STEP : 0;
+          const reqW = Math.max(s.tex.width + shiftX, Math.ceil(rightPx + shiftX) + PAD);
+          const reqH = Math.max(s.tex.height + shiftY, Math.ceil(bottomPx + shiftY) + PAD);
+          const nextW = Math.ceil(reqW / LIVE_STEP) * LIVE_STEP;
+          const nextH = Math.ceil(reqH / LIVE_STEP) * LIVE_STEP;
+          if (fitsLiveCanvas(nextW, nextH)) {
+            const nextTex = new CanvasTexture(nextW, nextH);
+            nextTex.ctx.setTransform(1, 0, 0, 1, 0, 0);
+            nextTex.ctx.drawImage(s.tex.canvas, shiftX, shiftY);
+            s.tex.destroy();
+            s.tex = nextTex;
+            s.liveCache.resizeAndShift(nextW, nextH, shiftX, shiftY, oldView);
+            view = { scale, ox: oldView.ox + shiftX, oy: oldView.oy + shiftY };
+            s.liveView = view;
+            reused = true;
+          }
+        }
+      }
+      if (!reused) {
+        const { ox, oy, w, h } = dims;
+        if (!s.tex) s.tex = new CanvasTexture(w, h);
+        else s.tex.resize(w, h);
+        if (!s.liveCache) s.liveCache = new LiveStrokeCache();
+        else s.liveCache.reset();
+        view = { scale, ox, oy };
+        s.liveView = view;
+      }
+      s.liveCache!.update(s.tex!.ctx, paintItem, view!, s.tex!.width, s.tex!.height, s.liveFrom);
+    } else {
+      this.#releaseLiveCache(s);
+      // Keep the raster phase used by canonical replay and full-redraw brushes.
+      const ox = PAD - b[0] * scale;
+      const oy = PAD - b[1] * scale;
+      let w = Math.ceil(bw * scale) + 2 * PAD;
+      let h = Math.ceil(bh * scale) + 2 * PAD;
+      if (live) {
+        w = Math.min(MAX_EDGE + 2 * PAD, Math.ceil(w / LIVE_STEP) * LIVE_STEP);
+        h = Math.min(MAX_EDGE + 2 * PAD, Math.ceil(h / LIVE_STEP) * LIVE_STEP);
+      }
 
-    // A new sample can change an already painted spline segment and its dabs.
-    const view = { scale, ox: PAD - b[0] * scale, oy: PAD - b[1] * scale };
-    const paintItem =
-      item.role === "mask"
-        ? { ...item, color: item.style.mop === "hide" ? "#e0483e" : "#4caf6a", style: { ...item.style, halo: false } }
-        : item;
-    paintItemLayer(s.tex.ctx, paintItem, view, live);
-    if (item.role !== "mask") {
-      const cov = this.clipFor?.(s.entry);
+      if (!s.tex) s.tex = new CanvasTexture(w, h);
+      else if (live && s.tex.width >= w && s.tex.height >= h && s.tex.width * s.tex.height <= 4 * w * h) s.tex.clear();
+      else s.tex.resize(w, h);
+
+      view = { scale, ox, oy };
+      paintItemLayer(s.tex.ctx, paintItem, view, live);
       if (cov) clipRaster(s.tex.ctx, w, h, b, view, cov);
     }
-    s.tex.upload();
-    const texture = s.tex.texture;
+    s.tex!.upload();
+    const texture = s.tex!.texture;
     if (!s.sprite) {
       s.sprite = new PIXI.Sprite(texture);
       s.sprite.eventMode = "none";
@@ -254,10 +355,11 @@ export class SpriteSet {
       this.container.addChild(s.sprite);
     } else if (s.sprite.texture !== texture) s.sprite.texture = texture;
     s.sprite.blendMode = pixiBlendMode(item.role === "mask" ? "normal" : effectiveBlend(item));
-    s.sprite.position.set(b[0] - PAD / scale, b[1] - PAD / scale);
+    s.sprite.position.set(-view!.ox / scale, -view!.oy / scale);
     s.sprite.scale.set(1 / scale);
     s.scale = target;
     s.dirty = false;
+    s.liveFrom = undefined;
     stats.itemRasters++;
   }
 

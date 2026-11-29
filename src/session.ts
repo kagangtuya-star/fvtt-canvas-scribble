@@ -997,11 +997,11 @@ export class Session implements ToolHost, RenderHost {
     return item;
   }
 
-  live(item: ScribbleItem): void {
+  live(item: ScribbleItem, from?: number): void {
     const existing = this.store.get(item.id);
-    this.store.put(item, "live");
+    this.store.put(item, "live", from);
     if (!existing) this.#live.start(item);
-    else this.#live.push(item);
+    else this.#live.push(item, from);
   }
 
   cancel(id: string): void {
@@ -3925,7 +3925,7 @@ export class Session implements ToolHost, RenderHost {
         };
         const tilt = channel(msg.tl, entry.item.tilt);
         const speed = channel(msg.sp, entry.item.speed);
-        this.store.put({ ...entry.item, points, angles, tilt, speed }, "live");
+        this.store.put({ ...entry.item, points, angles, tilt, speed }, "live", msg.from);
         this.#liveSeen.set(msg.id, performance.now());
         return;
       }

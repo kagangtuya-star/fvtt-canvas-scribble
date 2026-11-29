@@ -254,8 +254,16 @@ export class StrokeRecorder {
   #raw: InputSample | null = null;
   #lastP = 0.5;
   #finishedTip = false;
+  #changedFrom = 0;
+  #line = false;
   /** Straight-line mode (Shift while drawing). */
-  line = false;
+  get line(): boolean {
+    return this.#line;
+  }
+  set line(value: boolean) {
+    if (value !== this.#line) this.#changedFrom = 0;
+    this.#line = value;
+  }
 
   constructor(o: RecorderOptions) {
     this.#o = o;
@@ -282,6 +290,7 @@ export class StrokeRecorder {
     const wasLocked = c.locked;
     const p = c.project(x, y);
     if (!wasLocked && c.locked) {
+      this.#changedFrom = 0;
       const pts = this.#points;
       for (let i = 0; i + 2 < pts.length; i += 3) {
         const q = c.project(pts[i]!, pts[i + 1]!);
@@ -338,6 +347,7 @@ export class StrokeRecorder {
 
     const penAng = this.#o.recordAngles ? realPenAngle(s) : null;
     if (penAng !== null) {
+      if (!this.#hasPenAngles) this.#changedFrom = 0;
       this.#hasPenAngles = true;
       this.#lastAng = penAng;
     }
@@ -362,6 +372,7 @@ export class StrokeRecorder {
     const dx = q.x - this.#points[n - 3]!;
     const dy = q.y - this.#points[n - 2]!;
     if (Math.hypot(dx, dy) < this.#o.minDistance) {
+      this.#changedFrom = Math.min(this.#changedFrom, n / 3 - 1);
       this.#points[n - 1] = Math.max(this.#points[n - 1]!, p * 0.5 + this.#points[n - 1]! * 0.5);
       if (this.#o.recordTilt) this.#tilt[this.#tilt.length - 1] = this.#lastT;
       if (this.#o.recordSpeed) this.#speed[this.#speed.length - 1] = this.#lastV;
@@ -413,9 +424,8 @@ export class StrokeRecorder {
   }
 
   /** Preview per-point angles matching `preview()`, or `undefined` when no angles are recorded. */
-  previewAngles(): number[] | undefined {
+  previewAngles(ptsCount = this.preview().length / 3): number[] | undefined {
     if (!this.#o.recordAngles || !this.#hasPenAngles) return undefined;
-    const ptsCount = this.preview().length / 3;
     const ang = this.#angles.slice(0, ptsCount);
     while (ang.length < ptsCount) ang.push(this.#lastAng);
     return ang;
@@ -438,8 +448,16 @@ export class StrokeRecorder {
   /** Live item data: preview points plus any recorded angles and dynamics channels. */
   previewData(): { points: number[]; angles?: number[]; tilt?: number[]; speed?: number[] } {
     const points = this.preview();
-    const angles = this.previewAngles();
+    const angles = this.previewAngles(points.length / 3);
     return { points, ...(angles ? { angles } : {}), ...this.previewChannels(points.length / 3) };
+  }
+
+  /** Lower bound on the first changed point since the last published preview. */
+  takePreviewChange(): number {
+    const from = this.line ? 0 : this.#changedFrom;
+    // Any synthetic cursor tip follows the last stored point and is always provisional.
+    this.#changedFrom = this.pointCount;
+    return from;
   }
 
   #linePoints(): number[] {

@@ -23,6 +23,12 @@ export interface Entry {
   readonly bounds: Bounds;
   /** Local insertion order; stable z-order for items with equal createdAt. */
   readonly seq: number;
+  /** Local identity and point-change hint for consecutive live updates. Never serialized. */
+  readonly live?: { key: symbol; base?: symbol; from?: number };
+}
+
+export function liveChangeFrom(previous: Entry | undefined, next: Entry): number | undefined {
+  return previous?.live && previous.live.key === next.live?.base ? next.live.from : undefined;
 }
 
 export const compareEntries = (a: Entry, b: Entry): number => a.item.createdAt - b.item.createdAt || a.seq - b.seq;
@@ -114,9 +120,15 @@ export class ItemStore {
   }
 
   /** Insert or replace. Returns the stored entry. */
-  put(item: ScribbleItem, state: EntryState): Entry {
+  put(item: ScribbleItem, state: EntryState, liveFrom?: number): Entry {
     const previous = this.#entries.get(item.id);
-    const entry: Entry = { item, state, bounds: itemBounds(item), seq: previous?.seq ?? ++this.#seq };
+    const entry: Entry = {
+      item,
+      state,
+      bounds: itemBounds(item),
+      seq: previous?.seq ?? ++this.#seq,
+      ...(state === "live" ? { live: { key: Symbol(), base: previous?.live?.key, from: liveFrom } } : {}),
+    };
     this.#entries.set(item.id, entry);
     if (previous) this.#emit({ type: "update", entry, previous });
     else this.#emit({ type: "add", entry });

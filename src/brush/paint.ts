@@ -49,7 +49,7 @@ export function ctx2d(canvas: AnyCanvas): Ctx2D {
   return ctx;
 }
 
-const applyView = (ctx: Ctx2D, v: View) => ctx.setTransform(v.scale, 0, 0, v.scale, v.ox, v.oy);
+export const applyView = (ctx: Ctx2D, v: View) => ctx.setTransform(v.scale, 0, 0, v.scale, v.ox, v.oy);
 
 /** Effective blend mode for an item (per-item override or brush default). */
 export function effectiveBlend(item: ScribbleItem): BlendMode {
@@ -99,7 +99,7 @@ function mixHex(a: string, b: string, t: number): string {
 const mid = (a: number[], b: number[]) => [(a[0]! + b[0]!) / 2, (a[1]! + b[1]!) / 2];
 
 /** Closed Path2D through an outline polygon using quadratic midpoints (perfect-freehand's recommendation). */
-function outlinePath(poly: number[][]): Path2D {
+export function outlinePath(poly: number[][]): Path2D {
   const path = new Path2D();
   const n = poly.length;
   if (n < 3) {
@@ -181,6 +181,10 @@ export function haloColor(color: string): string {
   return luminance(color) < 0.16 ? "rgba(255,255,255,0.6)" : "rgba(0,0,0,0.55)";
 }
 
+export function haloBlurRadius(item: ScribbleItem, view: View): number {
+  return Math.max(1.5, Math.min(10, item.size * view.scale * 0.45));
+}
+
 function withHalo(ctx: Ctx2D, item: ScribbleItem, view: View, draw: () => void): void {
   if (!item.style.halo) {
     draw();
@@ -188,15 +192,16 @@ function withHalo(ctx: Ctx2D, item: ScribbleItem, view: View, draw: () => void):
   }
   ctx.save();
   ctx.shadowColor = haloColor(item.color);
-  ctx.shadowBlur = Math.max(1.5, Math.min(10, item.size * view.scale * 0.45));
+  ctx.shadowBlur = haloBlurRadius(item, view);
   draw();
   ctx.restore();
 }
 
-const spacingFor = (width: number, view: View) => Math.max(0.6 / view.scale, Math.min(width / 5, 6 / view.scale));
+export const spacingFor = (width: number, view: View) =>
+  Math.max(0.6 / view.scale, Math.min(width / 5, 6 / view.scale));
 
 /** Interpolate shortest angular difference between two angles (radians). */
-function lerpAngle(a: number, b: number, t: number): number {
+export function lerpAngle(a: number, b: number, t: number): number {
   let d = ((b - a + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
   if (d < -Math.PI) d += Math.PI * 2;
   return a + d * t;
@@ -206,7 +211,7 @@ function lerpAngle(a: number, b: number, t: number): number {
  * Resample a stroke in pure **space units** (independent of `view.scale`) with
  * parallel interpolated per-point angles and cumulative running length.
  */
-interface SpaceSample {
+export interface SpaceSample {
   x: number;
   y: number;
   p: number;
@@ -310,7 +315,7 @@ function buildSpaceSamples(item: ScribbleItem, stepUnits: number): SpaceSample[]
 }
 
 /** Resolve nib angle (radians) for a sample given the brush's `angleMode` and base `angle`. */
-function sampleAngle(s: SpaceSample, params: ResolvedBrushParams): number {
+export function sampleAngle(s: SpaceSample, params: ResolvedBrushParams): number {
   const baseRad = (params.angle * Math.PI) / 180;
   switch (params.angleMode) {
     case "follow":
@@ -328,7 +333,7 @@ function sampleAngle(s: SpaceSample, params: ResolvedBrushParams): number {
 /* -------------------------------------------- */
 
 /** Per-sample parameter modulation: multipliers, plus `ang` as a radian offset. */
-interface DabMods {
+export interface DabMods {
   size: number;
   flw: number;
   hrd: number;
@@ -338,27 +343,24 @@ interface DabMods {
   spc: number;
 }
 
-type SampleDynamics = (s: SpaceSample, i: number, nib: number) => DabMods;
+export type SampleDynamics = (s: SpaceSample, i: number, nib: number) => DabMods;
 
-/**
- * Evaluator of an item's custom dynamics, or `null` when the item uses the
- * brush's built-in response. The returned object is reused between calls.
- */
-function sampleDynamics(
+export function createSampleDynamics(
   item: ScribbleItem,
   brush: BrushDefinition,
-  list: readonly SpaceSample[],
+  getTan0: () => number,
 ): SampleDynamics | null {
   const dyn = itemDynamics(item, brush);
   if (!dyn) return null;
   const fns: CompiledDynamics = compileDynamics(dyn, hashString(item.id), item.size, dynamicsTargets(brush));
-  const frame: DynFrame = { p: 0.5, t: 0, v: 0, tan: 0, tan0: list[0]?.tan ?? 0, nib: 0, run: 0, i: 0 };
+  const frame: DynFrame = { p: 0.5, t: 0, v: 0, tan: 0, tan0: 0, nib: 0, run: 0, i: 0 };
   const mods: DabMods = { size: 1, flw: 1, hrd: 1, ang: 0, asp: 1, sct: 1, spc: 1 };
   return (s, i, nib) => {
     frame.p = s.p;
     frame.t = s.t;
     frame.v = s.v;
     frame.tan = s.tan;
+    frame.tan0 = getTan0();
     frame.nib = nib;
     frame.run = s.run;
     frame.i = i;
@@ -371,6 +373,19 @@ function sampleDynamics(
     mods.spc = fns.spc ? clamp(fns.spc(frame), 0.25, 4) : 1;
     return mods;
   };
+}
+
+/**
+ * Evaluator of an item's custom dynamics, or `null` when the item uses the
+ * brush's built-in response. The returned object is reused between calls.
+ */
+function sampleDynamics(
+  item: ScribbleItem,
+  brush: BrushDefinition,
+  list: readonly SpaceSample[],
+): SampleDynamics | null {
+  const tan0 = list[0]?.tan ?? 0;
+  return createSampleDynamics(item, brush, () => tan0);
 }
 
 /* -------------------------------------------- */
@@ -636,7 +651,7 @@ function paintNeon(ctx: Ctx2D, item: ScribbleItem, view: View, brush: BrushDefin
 /* -------------------------------------------- */
 
 /** Generate vertices of an oriented rectangle (or rounded rectangle when `corner > 0`). */
-function nibFootprint(
+export function nibFootprint(
   cx: number,
   cy: number,
   halfW: number,
@@ -710,7 +725,7 @@ function paintChisel(ctx: Ctx2D, item: ScribbleItem, view: View, brush: BrushDef
 }
 
 /** Add the convex hull of `pts` (monotone chain, counter-clockwise) as a sub-path. */
-function addHull(path: Path2D, pts: [number, number][]): void {
+export function addHull(path: Path2D, pts: [number, number][]): void {
   pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   const cross = (o: [number, number], a: [number, number], b: [number, number]) =>
     (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
@@ -736,7 +751,7 @@ function addHull(path: Path2D, pts: [number, number][]): void {
 /*  Engine 3: Parametric Dab / Stamp Engine     */
 /* -------------------------------------------- */
 
-interface DabContext {
+export interface DabContext {
   ctx: Ctx2D;
   item: ScribbleItem;
   brush: BrushDefinition;
@@ -748,7 +763,7 @@ interface DabContext {
   dyn: SampleDynamics | null;
 }
 
-function makeBristleSpec(count: number, seed: number) {
+export function makeBristleSpec(count: number, seed: number) {
   const rand = rng(seed ^ 0x4b1d2e3f);
   const n = Math.max(4, count);
   const out: { offset: number; width: number; alpha: number; phase: number }[] = [];
@@ -780,7 +795,7 @@ function drawSoftEllipse(ctx: Ctx2D, sprite: AnyCanvas, width: number, height: n
  * spacing dynamics). Without custom dynamics the brush's built-in pressure
  * response applies, exactly as before dynamics existed.
  */
-function emitSingleDab(dc: DabContext, s: SpaceSample, index: number): number {
+export function emitSingleDab(dc: DabContext, s: SpaceSample, index: number): number {
   const { ctx, item, brush, params, rand } = dc;
   const w = item.size;
   const baseAng = sampleAngle(s, params);

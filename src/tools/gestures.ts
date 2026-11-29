@@ -67,7 +67,7 @@ export interface ToolHost {
     extra?: Partial<ScribbleItem>,
   ): ScribbleItem;
   /** Show/stream a live item (first call starts it). */
-  live(item: ScribbleItem): void;
+  live(item: ScribbleItem, from?: number): void;
   /** Finalise one or more live items (grouped in a single Undo command). */
   commit(item: ScribbleItem): void;
   commitBatch?(items: ScribbleItem[]): void;
@@ -159,7 +159,7 @@ export class FreehandGesture implements Gesture {
     this.#lastSample = first;
     this.#rec.add(toSpace(target, first, !!brush?.pixelAligned && !!target.snapStep));
     this.#item = host.makeItem(target, spec.kind, spec.tool, this.#width, this.#rec.preview(), spec.extra);
-    this.#emitLive(this.#item);
+    this.#emitLive(this.#item, this.#rec.takePreviewChange());
     if (this.#rec.needsTick) this.#tickTimer = setInterval(() => this.#tick(), STABILIZER_TICK_MS);
   }
 
@@ -176,7 +176,7 @@ export class FreehandGesture implements Gesture {
     if (this.#rec.pointCount === before) return;
     if (this.#rec.full) this.#chain();
     this.#item = { ...this.#item, ...this.#rec.previewData() };
-    this.#emitLive(this.#item);
+    this.#emitLive(this.#item, this.#rec.takePreviewChange());
   }
 
   #stopTick(): void {
@@ -216,10 +216,10 @@ export class FreehandGesture implements Gesture {
     });
   }
 
-  #emitLive(primary: ScribbleItem): void {
-    this.#host.live(primary);
+  #emitLive(primary: ScribbleItem, from?: number): void {
+    this.#host.live(primary, from);
     for (let i = 1; i < this.#transforms.length; i++) {
-      this.#host.live(cloneTransformedItem(primary, this.#mirrorIds[i - 1]!, this.#transforms[i]!));
+      this.#host.live(cloneTransformedItem(primary, this.#mirrorIds[i - 1]!, this.#transforms[i]!), from);
     }
   }
 
@@ -263,6 +263,7 @@ export class FreehandGesture implements Gesture {
     const snap = !!brush?.pixelAligned && !!this.#target.snapStep;
     this.#rec.line = mods.shift && this.#spec.kind === "stroke";
 
+    const reset = !!this.#snapped;
     if (this.#snapped) {
       // Small hand jitter while holding preserves the QuickShape snap; larger drag exits snap.
       const last = samples.at(-1);
@@ -281,7 +282,8 @@ export class FreehandGesture implements Gesture {
     if (last) this.#lastSample = last;
     this.#lastMoveAt = typeof performance !== "undefined" ? performance.now() : Date.now();
     this.#item = { ...this.#item, ...this.#rec.previewData() };
-    this.#emitLive(this.#item);
+    const from = this.#rec.takePreviewChange();
+    this.#emitLive(this.#item, reset ? 0 : from);
     this.#armQuickShape();
   }
 
@@ -305,7 +307,7 @@ export class FreehandGesture implements Gesture {
       ...this.#spec.extra,
       style,
     });
-    this.#emitLive(this.#item);
+    this.#emitLive(this.#item, next.takePreviewChange());
   }
 
   #commitAll(primary: ScribbleItem): void {
