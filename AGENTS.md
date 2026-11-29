@@ -37,6 +37,13 @@ Architecture, protocol and harness details: `docs/DEVELOPMENT.md`; version notes
   curve preset touches `core/types.ts`, `TARGET_INFO` / `sanitizeDynamics`, the painter support list
   (`dynamicsTargets`), both language files and `tools/check-i18n.mjs`. Per-point channels (`angles`, `tilt`,
   `speed`) must stay parallel to `points` everywhere (recorder, simplification, codec, sanitize, live `p` deltas).
+- Layer system (`core/layers.ts`, `render/compose.ts`, `render/composite2d.ts`, `render/segments.ts`,
+  `render/backdrop-blend.ts`, `ui/layers-panel.ts`): unmodified scenes (no custom layer flags) must keep compiling to
+  one `PassSegment` per plane (zero visual change to existing marks). Adding a layer blend mode or layer property
+  touches `core/layers.ts` (`LAYER_BLENDS` / `sanitizeLayer` / `toWireLayer`), `render/composite2d.ts` (Canvas2D mapping
+  + W3C reference), `render/backdrop-blend.ts` (GLSL mode id + shader), `foundry/compat.ts` (`pixiLayerBlendMode`),
+  `ui/layers-panel.ts`, both language files and `tools/check-i18n.mjs`. `aud: "gm"` is display filtering only (never
+  describe it as secrecy, since Scene flags are readable by all clients).
 - The harness (`dev/`) imitates Foundry; results there are "tested in harness", not "tested in Foundry". Keep
   `docs/COMPATIBILITY.md` honest when reporting status.
 - Never push, create repositories or releases, or publish to the Foundry package directory without explicit

@@ -101,7 +101,9 @@ Socket `module.canvas-scribble`, envelope `{ v, t, scene, … }` (`src/net/proto
 | `d`                       | items deleted                                                                                |
 | `u`                       | item replaced (partial erase, undo / redo of an erase, layer change)                         |
 | `U`                       | up to 50 items replaced at once (multi-selection transform, recolour, undo / redo of those)  |
-| `c`                       | tiered clear (`mine`, `screen`, `mapTemp`, `allTemp`, `minePermanent`, `permanent`, `media`) |
+| `c`                       | tiered clear (`mine`, `screen`, `mapTemp`, `allTemp`, `minePermanent`, `permanent`, `layer`, `media`) |
+| `L`                       | upsert up to 50 layer / group nodes (create, rename, reorder, opacity, blend, mask, lock…)   |
+| `Ld`                      | delete up to 50 layer / group nodes with item disposition (`delete` or `move:<lid>`)         |
 | `q` / `r`                 | late joiner asks for temporary marks / a peer replies with its own                           |
 | `ms` / `mp` / `me` / `mu` | wet-media stroke start / points / end / undo                                                 |
 | `mq` / `mr`               | late joiner asks for wet-media strokes / a peer replays its own recent ones                  |
@@ -261,7 +263,21 @@ on the map is the result of brush ↔ paper exchange and fluid physics. Code in 
   within a 6 ms frame budget (at least one per
   frame); the shown tier only switches when all visible tiles of the new tier are ready. New marks are painted onto
   existing tiles in place when they are the newest; other changes rebuild the affected tiles. Least-recently-used
-  tiles are evicted.
+  tiles are evicted across all segments by a shared global `TextureBudget` (default 128 MiB).
+- **Layers & segment compiler** (`core/layers.ts`, `render/compose.ts`, `render/composite2d.ts`, `render/segments.ts`,
+  `render/backdrop-blend.ts`): the three Foundry stacking positions (`below`, `above`, `top`) act as fixed root planes
+  holding a validated, depth-bounded (≤ 4), cycle-free layer/group tree persisted one node per Scene flag key
+  (`flags.canvas-scribble.layers.<id>`) using lexicographic base62 fractional indexing. Unmodified scenes keep three
+  virtual base layers and compile to one `PassSegment` per plane (identical to the legacy pipeline). Multi-layer planes
+  compile consecutive flattenable layers/groups (including arbitrary opacities, all 16 W3C blend modes inside Canvas2D,
+  Alpha Lock `style.atop`, clipping groups, and vector-item layer masks `role: "mask"`) into `FlatSegment`s, splitting
+  plane-level non-normal blends (`BlendSegment`), scene-facing per-item blends (`PassSegment`), and live or preview
+  layers (`HotSegment`, ≤ 3 per plane, 1.5 s cooldown). Marks whose appearance depends on group opacity, clipping,
+  masks, Alpha Lock or stacking order stay in the tile program while live or fading. Updates are routed to both
+  sets of segments while a replacement warms up. Stage-4 WebGL `BackdropBlendFilter` for plane-level advanced blends
+  is opt-in (`advancedBlend` client setting, off by default until verified in real Foundry). Wet media sits as a fixed
+  node at the bottom of `below`, supporting visibility and exact Kubelka–Munk opacity (`lerp(map, R + T²·map, α)`).
+  Merge down is offered only when both layers' settings and the existing stroke timestamps preserve their appearance.
 - **Item sprites** (live, temporary, pending, and stored marks from the first blend upward): sprites blend against
   the scene in drawing order. Each item is rasterised into its own canvas, sized to its bounds
   (capped at 4096 px edge / 8 Mpx), re-rasterised only when it changes or the zoom tier changes; alpha follows the
