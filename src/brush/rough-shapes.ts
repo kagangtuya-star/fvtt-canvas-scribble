@@ -104,7 +104,7 @@ export function paintRoughShape(ctx: Ctx2D, item: ScribbleItem): void {
     fillWeight: Math.max(0.8, w * 0.5),
     hachureGap: Math.max(w * 2.4, 5),
     hachureAngle: -41,
-    disableMultiStroke: rgh < 0.25,
+    disableMultiStroke: true,
     disableMultiStrokeFill: rgh < 0.25,
   };
 
@@ -145,7 +145,7 @@ export function paintRoughArea(ctx: Ctx2D, item: ScribbleItem): void {
     fillWeight: Math.max(0.8, w * 0.55),
     hachureGap: Math.max(w * 2.8, 6),
     hachureAngle: -41,
-    disableMultiStroke: rgh < 0.25,
+    disableMultiStroke: true,
   });
   drawDrawable(ctx, drawable, item.color, w, fill, !!item.style.dash);
 }
