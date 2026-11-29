@@ -19,8 +19,11 @@ import type { BrushId, ScribbleItem } from "../src/core/types.ts";
 import type { Message } from "../src/net/protocol.ts";
 import { SceneRenderer } from "../src/render/renderer.ts";
 import type { RenderTargets } from "../src/render/renderer.ts";
+import { HotSegment, PassSegment } from "../src/render/segments.ts";
 import { SpriteSet } from "../src/render/sprites.ts";
 import { stats } from "../src/render/stats.ts";
+import { TextureBudget, TILE_PAD } from "../src/render/tiles.ts";
+import type { TileFrame } from "../src/render/tiles.ts";
 import { Session } from "../src/session.ts";
 import { ALICE, BOB, line, makeItem, SCENE } from "./helpers.ts";
 
@@ -1170,6 +1173,103 @@ describe("program-mode tile invalidation for masked / alpha-locked live strokes"
     const buildsForTail = stats.tileBuilds - beforeBuilds;
     assert.ok(buildsForTail >= 1 && buildsForTail <= 2, `only tail tile(s) should rebuild, got ${buildsForTail}`);
   });
+});
+
+describe("sprite-to-tile handoff", () => {
+  for (const kind of ["pass", "hot"] as const) {
+    it(`keeps the ${kind} preview and existing tiles intact until all stroke tiles can replace it`, (t) => {
+      installStubs(t);
+      const store = new ItemStore();
+      const lid = "drawing";
+      const style = { id: kind, lid, alpha: 1, blend: "normal" as const, lids: [lid], maskLids: [] };
+      const segment =
+        kind === "pass"
+          ? new PassSegment({ ...style, kind })
+          : new HotSegment(
+              { ...style, kind, ops: [{ t: "items", lid, atopAware: false }], compositeTransient: false },
+              {
+                budget: new TextureBudget(),
+                getItems: () => [...store.values()].filter((e) => e.state === "stored"),
+                getProgramItems: () => [],
+                getMasks: () => [],
+                advancedBlend: () => false,
+              },
+            );
+      t.after(() => segment.destroy());
+      const put = (item: ScribbleItem, state: "live" | "stored") => {
+        store.put(item, state);
+        segment.put(store.get(item.id)!, false);
+      };
+      const frame: TileFrame = { view: [1, 1, 2000, 300], tier: 1, frame: 0, deadline: Infinity };
+      const tick = () => segment.frame({ ...frame, frame: ++frame.frame }, 1_000_000);
+      const stroke = makeItem({
+        id: "long",
+        lid,
+        tool: "pixel",
+        size: 6,
+        opacity: 0.5,
+        points: [20, 100, 0.5, 1450, 100, 0.5],
+      });
+      put({ ...stroke, id: "background", points: [20, 150, 0.5, 1450, 150, 0.5] }, "stored");
+      put(stroke, "live");
+      tick();
+
+      const visible = (container: PIXI.Container) =>
+        ((container as unknown as MockContainer).children as MockSprite[]).filter((sprite) => sprite.visible);
+      const samples = [100, 650, 1250];
+      const layersAt = (y: number) =>
+        samples.map(
+          (x) =>
+            [
+              ...visible(segment.tiles.container).map((sprite) => ({ sprite, pad: TILE_PAD })),
+              ...visible(segment.sprites.container).map((sprite) => ({ sprite, pad: 0 })),
+            ].filter(({ sprite, pad }) => {
+              const canvas = sprite.texture.baseTexture.canvas;
+              const sx = x - sprite.position.x + pad;
+              const sy = y - sprite.position.y + pad;
+              return (
+                sx >= pad &&
+                sx < canvas.width - pad &&
+                sy >= pad &&
+                sy < canvas.height - pad &&
+                canvas.pixels[sy * canvas.width + sx]! > 0
+              );
+            }).length,
+        );
+      const preview = firstSprite(segment.sprites);
+      assert.deepEqual(layersAt(100), [1, 1, 1]);
+      assert.deepEqual(layersAt(150), [1, 1, 1]);
+
+      // Two stroke tiles require a rebuild; the third could otherwise append in place.
+      segment.invalidateItem([20, 90, 600, 110]);
+      // An unrelated visible tile must not delay this handoff.
+      segment.invalidateItem([1600, 90, 1650, 110]);
+      put(stroke, "stored");
+      const before = stats.tileBuilds;
+      frame.deadline = -Infinity;
+      for (let i = 1; i <= 3; i++) {
+        tick();
+        assert.equal(stats.tileBuilds - before, i, "only one tile is rasterized per frame");
+        assert.deepEqual(layersAt(100), [1, 1, 1], "no missing segment or double painting");
+        assert.deepEqual(layersAt(150), [1, 1, 1], "the old tile background remains visible during staging");
+        assert.equal(preview.destroyed, i === 3, "the preview is dropped in the frame publishing all affected tiles");
+      }
+
+      // Deleting a stroke partway through a second handoff must not publish any of its staged pixels.
+      const canceled = { ...stroke, id: "canceled", points: [20, 200, 0.5, 1450, 200, 0.5] };
+      put(canceled, "live");
+      tick();
+      put(canceled, "stored");
+      tick();
+      assert.deepEqual(layersAt(200), [1, 1, 1]);
+      store.remove(canceled.id);
+      segment.remove(canceled.id);
+      frame.deadline = Infinity;
+      tick();
+      assert.deepEqual(layersAt(200), [0, 0, 0]);
+      assert.deepEqual(layersAt(100), [1, 1, 1]);
+    });
+  }
 });
 
 describe("commonControlPointPrefix & full-redraw fallback parity", () => {

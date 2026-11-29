@@ -46,7 +46,7 @@ export interface ItemSprite {
   scale: number;
   order: number;
   dirty: boolean;
-  /** Being replaced by a cache tile: removed after the tiles' next frame. */
+  /** Keep the last displayed raster until the replacement tiles are published. */
   retiring: boolean;
   /** Incremental live-stroke renderer & prefix cache (allocated only while live). */
   liveCache: LiveStrokeCache | null;
@@ -171,16 +171,19 @@ export class SpriteSet {
   }
 
   /** Keep showing the sprite until {@link dropRetired} (hand-over to the tile cache). */
-  retire(id: string): void {
+  retire(id: string): boolean {
     const s = this.#sprites.get(id);
-    if (s) {
-      s.retiring = true;
-      this.#releaseLiveCache(s);
+    if (!s?.sprite) {
+      this.remove(id);
+      return false;
     }
+    s.retiring = true;
+    this.#releaseLiveCache(s);
+    return true;
   }
 
-  dropRetired(): void {
-    for (const [id, s] of this.#sprites) if (s.retiring) this.remove(id);
+  dropRetired(ready: (id: string) => boolean): void {
+    for (const [id, s] of this.#sprites) if (s.retiring && ready(id)) this.remove(id);
   }
 
   remove(id: string): void {
@@ -234,6 +237,10 @@ export class SpriteSet {
       const live = state === "live";
       const alpha = live ? item.opacity : item.opacity * lifeAlpha(item, f.now);
       const inView = !f.view || boundsIntersect(s.entry.bounds, f.view);
+      if (s.retiring) {
+        if (s.sprite) s.sprite.visible = alpha > 0 && inView;
+        continue;
+      }
       if (alpha <= 0 || !inView) {
         if (!inView && state === "stored" && s.tex) this.#releaseRaster(s);
         else if (s.sprite) s.sprite.visible = false;
@@ -276,7 +283,7 @@ export class SpriteSet {
     scale *= k;
 
     let view: View;
-    if (live && !s.retiring && !cov && supportsIncrementalLive(paintItem)) {
+    if (live && !cov && supportsIncrementalLive(paintItem)) {
       // Keep density constant while a stroke grows. Step down with headroom when a
       // limit is reached instead of rebuilding at a slightly different scale every frame.
       const sameTarget = s.scale === target && s.liveView;

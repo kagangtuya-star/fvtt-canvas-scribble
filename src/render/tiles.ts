@@ -94,21 +94,25 @@ export function tileRange(bounds: Bounds, tier: number): [x0: number, y0: number
   ];
 }
 
-interface Tile {
-  key: string;
-  tier: number;
-  ix: number;
-  iy: number;
-  bounds: Bounds;
-  ready: boolean;
-  /** Ready and contains nothing: no texture allocated. */
-  empty: boolean;
+interface TileRaster {
   tex: CanvasTexture | null;
   sprite: PIXI.Sprite | null;
   /** Last entry composited (append check). */
   last: Entry | null;
-  used: number;
   budgetEntry: BudgetEntry | null;
+}
+
+const emptyRaster = (): TileRaster => ({ tex: null, sprite: null, last: null, budgetEntry: null });
+
+interface Tile {
+  key: string;
+  tier: number;
+  bounds: Bounds;
+  /** Whether the latest content has been built (possibly still staged). */
+  ready: boolean;
+  front: TileRaster;
+  staged: TileRaster | null;
+  used: number;
 }
 
 export interface TileFrame {
@@ -141,6 +145,7 @@ export class TileCache {
   readonly #budget: TextureBudget | null;
   readonly #tiles = new Map<string, Tile>();
   readonly #entries = new Map<string, Entry>();
+  readonly #handoffs = new Map<string, Bounds>();
   #sorted: Entry[] | null = null;
   #program: ProgramSource | null = null;
   #mask: MaskSource | null = null;
@@ -169,7 +174,7 @@ export class TileCache {
   /** Number of tiles holding a texture. */
   get textureCount(): number {
     let n = 0;
-    for (const t of this.#tiles.values()) if (t.tex) n++;
+    for (const { front, staged } of this.#tiles.values()) n += Number(!!front.tex) + Number(!!staged?.tex);
     return n;
   }
 
@@ -187,10 +192,12 @@ export class TileCache {
   setSpriteStyle(alpha: number, blendMode?: number | string): void {
     this.#spriteAlpha = alpha;
     if (blendMode !== undefined) this.#spriteBlend = blendMode;
-    for (const tile of this.#tiles.values()) {
-      if (!tile.sprite) continue;
-      tile.sprite.alpha = alpha;
-      if (this.#spriteBlend !== null) tile.sprite.blendMode = this.#spriteBlend;
+    for (const { front, staged } of this.#tiles.values()) {
+      for (const sprite of [front.sprite, staged?.sprite]) {
+        if (!sprite) continue;
+        sprite.alpha = alpha;
+        if (this.#spriteBlend !== null) sprite.blendMode = this.#spriteBlend;
+      }
     }
   }
 
@@ -203,6 +210,40 @@ export class TileCache {
   /*  Content changes                             */
   /* -------------------------------------------- */
 
+  /** Stage the destination tiles while the old item sprite is still visible. */
+  stageHandoff(id: string, bounds: Bounds): void {
+    const previous = this.#handoffs.get(id);
+    this.#handoffs.set(id, bounds);
+    if (previous) this.#invalidateHandoff(previous);
+    this.invalidateBounds(bounds);
+  }
+
+  cancelHandoff(id: string): void {
+    const bounds = this.#handoffs.get(id);
+    if (!bounds) return;
+    this.#handoffs.delete(id);
+    this.#invalidateHandoff(bounds);
+  }
+
+  #invalidateHandoff(bounds: Bounds): void {
+    for (const tile of this.#tilesTouching(bounds)) {
+      tile.ready = false;
+      if (tile.staged && !this.#touchesHandoff(tile)) {
+        this.#releaseTexture(tile.staged);
+        tile.staged = null;
+      }
+    }
+  }
+
+  isHandingOff(id: string): boolean {
+    return this.#handoffs.has(id);
+  }
+
+  #touchesHandoff(tile: Tile): boolean {
+    for (const bounds of this.#handoffs.values()) if (boundsIntersect(bounds, tile.bounds)) return true;
+    return false;
+  }
+
   add(entry: Entry): void {
     const previous = this.#entries.get(entry.item.id);
     if (previous) {
@@ -213,18 +254,7 @@ export class TileCache {
     this.#sorted = null;
     for (const tile of this.#tilesTouching(entry.bounds)) {
       if (!tile.ready) continue;
-      if (tile.tier !== this.#shownTier || (tile.last && compareEntries(entry, tile.last) <= 0)) {
-        tile.ready = false;
-        continue;
-      }
-      // Append in place: newest item goes on top of the tile.
-      if (tile.empty) {
-        this.#ensureTexture(tile);
-        tile.empty = false;
-      }
-      this.#composite(tile, entry);
-      tile.last = entry;
-      tile.tex!.upload();
+      this.#append(tile, entry);
     }
   }
 
@@ -235,20 +265,28 @@ export class TileCache {
     let allAppended = true;
     for (const tile of this.#tilesTouching(entry.bounds)) {
       if (!tile.ready) continue;
-      if (tile.tier !== this.#shownTier || (tile.last && compareEntries(entry, tile.last) <= 0)) {
-        tile.ready = false;
-        allAppended = false;
-        continue;
-      }
-      if (tile.empty) {
-        this.#ensureTexture(tile);
-        tile.empty = false;
-      }
-      this.#composite(tile, entry);
-      tile.last = entry;
-      tile.tex!.upload();
+      if (!this.#append(tile, entry)) allAppended = false;
     }
     return allAppended;
+  }
+
+  #append(tile: Tile, entry: Entry): boolean {
+    const raster = tile.front;
+    if (
+      tile.tier !== this.#shownTier ||
+      tile.staged ||
+      this.#touchesHandoff(tile) ||
+      (raster.last && compareEntries(entry, raster.last) <= 0)
+    ) {
+      tile.ready = false;
+      return false;
+    }
+    // Append in place: newest item goes on top of the tile.
+    this.#ensureTexture(tile, raster);
+    this.#composite(tile, raster, entry);
+    raster.last = entry;
+    raster.tex!.upload();
+    return true;
   }
 
   update(entry: Entry, previous: Entry): void {
@@ -270,6 +308,7 @@ export class TileCache {
   clear(): void {
     this.#entries.clear();
     this.#sorted = null;
+    this.#finishHandoffs(false);
     this.invalidateAll();
   }
 
@@ -285,7 +324,7 @@ export class TileCache {
 
   /** Discard stale pictures when cached items switch to individual sprites. */
   discardRasters(): void {
-    for (const tile of this.#tiles.values()) this.#releaseTexture(tile);
+    for (const tile of this.#tiles.values()) this.#releaseTile(tile);
     this.#tiles.clear();
     this.#shownTier = 0;
   }
@@ -304,7 +343,7 @@ export class TileCache {
     for (let iy = y0; iy <= y1; iy++) {
       for (let ix = x0; ix <= x1; ix++) {
         const tile = this.#tiles.get(`${tier}:${ix}:${iy}`);
-        if (!tile || !tile.ready) return false;
+        if (!tile?.ready || tile.staged) return false;
       }
     }
     return true;
@@ -327,12 +366,12 @@ export class TileCache {
     for (let iy = y0; iy <= y1; iy++) {
       for (let ix = x0; ix <= x1; ix++) {
         const tile = this.#tiles.get(`${tier}:${ix}:${iy}`);
-        if (!tile || !tile.tex || tile.empty) continue;
+        if (!tile?.front.tex) continue;
         const dx = tile.bounds[0] * view.scale + view.ox;
         const dy = tile.bounds[1] * view.scale + view.oy;
         const dw = (tile.bounds[2] - tile.bounds[0]) * view.scale;
         const dh = (tile.bounds[3] - tile.bounds[1]) * view.scale;
-        dstCtx.drawImage(tile.tex.canvas, TILE_PAD, TILE_PAD, TILE_INNER, TILE_INNER, dx, dy, dw, dh);
+        dstCtx.drawImage(tile.front.tex.canvas, TILE_PAD, TILE_PAD, TILE_INNER, TILE_INNER, dx, dy, dw, dh);
         any = true;
       }
     }
@@ -366,27 +405,61 @@ export class TileCache {
     const dist = (t: Tile) => Math.hypot((t.bounds[0] + t.bounds[2]) / 2 - cx, (t.bounds[1] + t.bounds[3]) / 2 - cy);
     const queue = target.filter((t) => !t.ready).sort((a, b) => dist(a) - dist(b));
     if (shown !== target) queue.push(...shown.filter((t) => !t.ready));
+    if (this.#handoffs.size) {
+      // Finish the visible handoff before spending the budget on unrelated tiles or a new tier.
+      const first = new Set(shown.filter((t) => !t.ready && this.#touchesHandoff(t)));
+      queue.sort((a, b) => Number(first.has(b)) - Number(first.has(a)));
+    }
     let built = 0;
     for (const tile of queue) {
       if (built > 0 && performance.now() > f.deadline) break;
-      this.#build(tile, now);
+      const raster = this.#touchesHandoff(tile) ? (tile.staged ??= emptyRaster()) : tile.front;
+      this.#build(tile, raster, now);
       built++;
     }
 
-    if (this.#shownTier !== f.tier && target.every((t) => t.ready)) this.#shownTier = f.tier;
+    if (this.#shownTier !== f.tier && (!this.#handoffs.size || target.length) && target.every((t) => t.ready)) {
+      this.#shownTier = f.tier;
+    }
     const visible = this.#shownTier === f.tier ? target : shown;
+    // An empty visible list can mean the viewport exceeded the tile-count guard.
+    // Keep visible sprites in that case until the cache can show their replacements.
+    if (
+      this.#handoffs.size &&
+      (visible.length
+        ? visible.every((t) => !this.#touchesHandoff(t) || (t.ready && t.staged))
+        : ![...this.#handoffs.values()].some((b) => boundsIntersect(b, f.view)))
+    ) {
+      this.#finishHandoffs(true);
+    }
 
     if (this.kind !== "mask") {
       // Display only the shown tier's visible tiles. Dirty tiles keep their previous picture until rebuilt.
       const on = new Set(visible);
       for (const tile of this.#tiles.values()) {
-        if (tile.sprite) tile.sprite.visible = on.has(tile) && !tile.empty;
+        if (tile.front.sprite) tile.front.sprite.visible = on.has(tile);
       }
     }
 
     this.#evict(f.frame);
     stats.tiles = this.#budget ? this.#budget.count : this.textureCount;
     return queue.length > built || this.#shownTier !== f.tier;
+  }
+
+  #finishHandoffs(publish: boolean): void {
+    for (const tile of this.#tiles.values()) {
+      if (!tile.staged) continue;
+      if (publish && tile.ready) {
+        this.#releaseTexture(tile.front);
+        tile.front = tile.staged;
+      } else {
+        // Offscreen and other tiers can rebuild on demand once the sprite is gone.
+        this.#releaseTexture(tile.staged);
+        tile.ready = false;
+      }
+      tile.staged = null;
+    }
+    this.#handoffs.clear();
   }
 
   #visibleTiles(tier: number, view: Bounds, frame: number): Tile[] {
@@ -403,35 +476,30 @@ export class TileCache {
           tile = {
             key,
             tier,
-            ix,
-            iy,
             bounds: [ix * size, iy * size, (ix + 1) * size, (iy + 1) * size],
             ready: false,
-            empty: false,
-            tex: null,
-            sprite: null,
-            last: null,
+            front: emptyRaster(),
+            staged: null,
             used: frame,
-            budgetEntry: null,
           };
           this.#tiles.set(key, tile);
         }
         tile.used = frame;
-        if (tile.budgetEntry) tile.budgetEntry.used = frame;
+        if (tile.front.budgetEntry) tile.front.budgetEntry.used = frame;
+        if (tile.staged?.budgetEntry) tile.staged.budgetEntry.used = frame;
         list.push(tile);
       }
     }
     return list;
   }
 
-  #build(tile: Tile, now?: number): void {
+  #build(tile: Tile, raster: TileRaster, now?: number): void {
     if (this.kind === "program" && this.#program) {
       const s = tile.tier;
       const view = { scale: s, ox: TILE_PAD - tile.bounds[0] * s, oy: TILE_PAD - tile.bounds[1] * s };
-      const hadTex = !!tile.tex;
-      this.#ensureTexture(tile);
-      tile.tex!.clear();
-      const drew = executeOps(tile.tex!.ctx, tile.tex!.canvas, this.#program.ops, {
+      this.#ensureTexture(tile, raster);
+      raster.tex!.clear();
+      const drew = executeOps(raster.tex!.ctx, raster.tex!.canvas, this.#program.ops, {
         view,
         tileBounds: tile.bounds,
         width: TILE_CANVAS,
@@ -442,29 +510,27 @@ export class TileCache {
       });
       tile.ready = true;
       const appLid = this.#program.appendableLid;
-      tile.last = appLid
+      raster.last = appLid
         ? (this.#program
             .getItems(appLid)
             .filter((e) => boundsIntersect(e.bounds, tile.bounds))
             .at(-1) ?? null)
         : null;
       if (!drew) {
-        tile.empty = true;
-        this.#releaseTexture(tile);
+        this.#releaseTexture(raster);
         return;
       }
-      tile.empty = false;
-      tile.tex!.upload();
-      if (!hadTex || drew) stats.tileBuilds++;
+      raster.tex!.upload();
+      stats.tileBuilds++;
       return;
     }
 
     if (this.kind === "mask" && this.#mask) {
       const s = tile.tier;
       const view = { scale: s, ox: TILE_PAD - tile.bounds[0] * s, oy: TILE_PAD - tile.bounds[1] * s };
-      this.#ensureTexture(tile);
+      this.#ensureTexture(tile, raster);
       const nonEmpty = renderMask(
-        tile.tex!.ctx,
+        raster.tex!.ctx,
         this.#mask.fill,
         this.#mask.getMasks(),
         view,
@@ -473,13 +539,11 @@ export class TileCache {
         TILE_CANVAS,
       );
       tile.ready = true;
-      tile.last = null;
+      raster.last = null;
       if (!nonEmpty) {
-        tile.empty = true;
-        this.#releaseTexture(tile);
+        this.#releaseTexture(raster);
         return;
       }
-      tile.empty = false;
       stats.tileBuilds++;
       return;
     }
@@ -487,21 +551,19 @@ export class TileCache {
     // Legacy "items" mode.
     const items = this.#ordered().filter((e) => boundsIntersect(e.bounds, tile.bounds));
     tile.ready = true;
-    tile.last = items.at(-1) ?? null;
+    raster.last = items.at(-1) ?? null;
     if (!items.length) {
-      tile.empty = true;
-      this.#releaseTexture(tile);
+      this.#releaseTexture(raster);
       return;
     }
-    tile.empty = false;
-    this.#ensureTexture(tile);
-    tile.tex!.clear();
-    for (const entry of items) this.#composite(tile, entry);
-    tile.tex!.upload();
+    this.#ensureTexture(tile, raster);
+    raster.tex!.clear();
+    for (const entry of items) this.#composite(tile, raster, entry);
+    raster.tex!.upload();
     stats.tileBuilds++;
   }
 
-  #composite(tile: Tile, entry: Entry): void {
+  #composite(tile: Tile, raster: TileRaster, entry: Entry): void {
     const s = tile.tier;
     const view = { scale: s, ox: TILE_PAD - tile.bounds[0] * s, oy: TILE_PAD - tile.bounds[1] * s };
     const b = entry.bounds;
@@ -510,78 +572,87 @@ export class TileCache {
     const x1 = Math.min(TILE_CANVAS, Math.ceil(b[2] * s + view.ox));
     const y1 = Math.min(TILE_CANVAS, Math.ceil(b[3] * s + view.oy));
     if (x1 <= x0 || y1 <= y0) return;
-    compositeItem(tile.tex!.ctx, entry.item, view, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+    compositeItem(raster.tex!.ctx, entry.item, view, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
   }
 
-  #ensureTexture(tile: Tile): void {
-    if (tile.tex) return;
-    tile.tex = new CanvasTexture(TILE_CANVAS, TILE_CANVAS, { x: TILE_PAD, y: TILE_PAD, w: TILE_INNER, h: TILE_INNER });
+  #ensureTexture(tile: Tile, raster: TileRaster): void {
+    if (raster.tex) return;
+    raster.tex = new CanvasTexture(TILE_CANVAS, TILE_CANVAS, {
+      x: TILE_PAD,
+      y: TILE_PAD,
+      w: TILE_INNER,
+      h: TILE_INNER,
+    });
     if (this.kind !== "mask") {
-      const sprite = new PIXI.Sprite(tile.tex.texture);
+      const sprite = new PIXI.Sprite(raster.tex.texture);
       sprite.position.set(tile.bounds[0], tile.bounds[1]);
       sprite.scale.set(1 / tile.tier);
       sprite.eventMode = "none";
       sprite.visible = false;
       sprite.alpha = this.#spriteAlpha;
       if (this.#spriteBlend !== null) sprite.blendMode = this.#spriteBlend;
-      tile.sprite = this.container.addChild(sprite);
+      raster.sprite = this.container.addChild(sprite);
     }
     if (this.#budget) {
       const entry: BudgetEntry = {
         bytes: TILE_BYTES,
         used: tile.used,
         evict: () => {
-          this.#releaseTexture(tile);
+          this.#releaseTile(tile);
           this.#tiles.delete(tile.key);
         },
       };
-      tile.budgetEntry = entry;
+      raster.budgetEntry = entry;
       this.#budget.add(entry);
     }
   }
 
-  #releaseTexture(tile: Tile): void {
-    if (tile.budgetEntry) {
-      this.#budget?.remove(tile.budgetEntry);
-      tile.budgetEntry = null;
+  #releaseTile(tile: Tile): void {
+    this.#releaseTexture(tile.front);
+    if (tile.staged) this.#releaseTexture(tile.staged);
+  }
+
+  #releaseTexture(raster: TileRaster): void {
+    if (raster.budgetEntry) {
+      this.#budget?.remove(raster.budgetEntry);
+      raster.budgetEntry = null;
     }
-    if (tile.sprite) {
-      if (!tile.sprite.destroyed) {
-        tile.sprite.parent?.removeChild(tile.sprite);
-        tile.sprite.destroy();
+    if (raster.sprite) {
+      if (!raster.sprite.destroyed) {
+        raster.sprite.parent?.removeChild(raster.sprite);
+        raster.sprite.destroy();
       }
-      tile.sprite = null;
+      raster.sprite = null;
     }
-    tile.tex?.destroy();
-    tile.tex = null;
+    raster.tex?.destroy();
+    raster.tex = null;
   }
 
   #hideAll(): void {
-    for (const tile of this.#tiles.values()) if (tile.sprite) tile.sprite.visible = false;
+    for (const { front } of this.#tiles.values()) if (front.sprite) front.sprite.visible = false;
   }
 
   #evict(frame: number): void {
     if (this.#budget) {
       this.#budget.evict(frame);
     } else {
-      let textures = 0;
-      for (const t of this.#tiles.values()) if (t.tex) textures++;
+      let textures = this.textureCount;
       if (textures > this.#maxTextures) {
         const victims = [...this.#tiles.values()]
-          .filter((t) => t.tex && t.used < frame)
+          .filter((t) => (t.front.tex || t.staged?.tex) && t.used < frame)
           .sort((a, b) => a.used - b.used);
         for (const t of victims) {
           if (textures <= this.#maxTextures) break;
-          this.#releaseTexture(t);
+          textures -= Number(!!t.front.tex) + Number(!!t.staged?.tex);
+          this.#releaseTile(t);
           this.#tiles.delete(t.key);
-          textures--;
         }
       }
     }
     // Forget bookkeeping of empty/unbuilt tiles that have not been looked at for a while.
     if (this.#tiles.size > 4 * this.#maxTextures) {
       for (const t of [...this.#tiles.values()]) {
-        if (!t.tex && t.used < frame - 120) this.#tiles.delete(t.key);
+        if (!t.front.tex && !t.staged?.tex && t.used < frame - 120) this.#tiles.delete(t.key);
       }
     }
   }
@@ -589,6 +660,7 @@ export class TileCache {
   destroy(): void {
     this.discardRasters();
     this.#entries.clear();
+    this.#handoffs.clear();
     this.#sorted = null;
     this.#program = null;
     this.#mask = null;

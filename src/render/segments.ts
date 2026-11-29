@@ -106,27 +106,32 @@ export class PassSegment implements RenderSegment {
         const was = cached(other, oldFirst);
         if (was === cached(other, first)) continue;
         if (was) {
+          tiles.cancelHandoff(other.item.id);
           tiles.remove(other.item.id);
           this.sprites.put(other);
           discardRasters = true;
         } else {
-          tiles.add(other);
-          this.sprites.retire(other.item.id);
+          this.#cache(other);
         }
       }
     }
     const wasCached = before && cached(before, oldFirst);
     const isCached = entry && cached(entry, first);
-    if (isCached) {
-      if (wasCached) tiles.update(entry, before);
-      else tiles.add(entry);
-      this.sprites.retire(id);
-    } else if (wasCached) {
+    if (isCached) this.#cache(entry, wasCached ? before : undefined);
+    else if (wasCached) {
+      tiles.cancelHandoff(id);
       tiles.remove(id);
       if (entry) discardRasters = true;
     }
     if (discardRasters) tiles.discardRasters();
     return !!isCached;
+  }
+
+  #cache(entry: Entry, before?: Entry): void {
+    const id = entry.item.id;
+    if (this.sprites.retire(id)) this.tiles.stageHandoff(id, entry.bounds);
+    if (before) this.tiles.update(entry, before);
+    else this.tiles.add(entry);
   }
 
   remove(id: string): void {
@@ -160,8 +165,8 @@ export class PassSegment implements RenderSegment {
 
   frame(f: TileFrame, now: number): void {
     this.tiles.frame(f);
+    this.sprites.dropRetired((id) => !this.tiles.isHandingOff(id));
     this.sprites.frame({ now, scale: f.tier, tolerance: 0, view: f.view, deadline: f.deadline });
-    this.sprites.dropRetired();
   }
 
   destroy(): void {
@@ -387,14 +392,17 @@ export class HotSegment implements RenderSegment {
 
   put(entry: Entry, transient: boolean): void {
     if (this.spec.compositeTransient) return;
+    const id = entry.item.id;
     if (entry.state === "stored" && !transient) {
-      this.sprites.retire(entry.item.id);
+      if (this.sprites.retire(id)) this.tiles.stageHandoff(id, entry.bounds);
       return;
     }
+    this.tiles.cancelHandoff(id);
     this.sprites.put(entry);
   }
 
   remove(id: string): void {
+    this.tiles.cancelHandoff(id);
     this.sprites.remove(id);
   }
 
@@ -461,8 +469,8 @@ export class HotSegment implements RenderSegment {
 
   frame(f: TileFrame, now: number): void {
     this.tiles.frame(f, now);
+    this.sprites.dropRetired((id) => !this.tiles.isHandingOff(id));
     this.sprites.frame({ now, scale: f.tier, tolerance: 0, view: f.view, deadline: f.deadline });
-    this.sprites.dropRetired();
   }
 
   destroy(): void {
