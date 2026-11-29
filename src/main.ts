@@ -14,6 +14,7 @@ import { openClearMenu, runClear } from "./ui/clear-menu.ts";
 import { BrushCursor } from "./ui/cursor.ts";
 import { GuidesOverlay } from "./ui/guides.ts";
 import { DebugPanel, NameTags } from "./ui/overlay.ts";
+import { LayersPanel } from "./ui/layers-panel.ts";
 import { Palette } from "./ui/palette.ts";
 import { TextEditor } from "./ui/text-editor.ts";
 
@@ -25,6 +26,7 @@ import { TextEditor } from "./ui/text-editor.ts";
 interface App {
   session: Session;
   palette: Palette;
+  layersPanel: LayersPanel;
   cursor: BrushCursor;
   guides: GuidesOverlay;
   input: PointerInput;
@@ -54,8 +56,12 @@ function paletteWanted(a: App): boolean {
 
 function refreshUI(): void {
   if (!app) return;
-  app.palette.show(paletteWanted(app));
+  const wantPalette = paletteWanted(app);
+  app.palette.show(wantPalette);
   app.palette.render();
+  const wantLayers = wantPalette && app.session.prefs.layersPanelOpen && !!app.session.map();
+  app.layersPanel.show(wantLayers);
+  if (wantLayers) app.layersPanel.render();
   if (boardEnabled()) app.cursor.refresh();
   else app.cursor.hide();
   app.guides.setActive(boardEnabled());
@@ -100,7 +106,10 @@ Hooks.once("setup", () => {
     palette: new Palette(session, {
       openClearMenu: (anchor) => openClearMenu(session, anchor),
       hidden: () => app?.hidden ?? false,
+      toggleLayersPanel: () => session.setPrefs({ layersPanelOpen: !session.prefs.layersPanelOpen }),
+      layersPanelOpen: () => session.prefs.layersPanelOpen,
     }),
+    layersPanel: new LayersPanel(session),
     cursor: new BrushCursor(session),
     guides: new GuidesOverlay(session),
     input: null as unknown as PointerInput,
@@ -116,10 +125,14 @@ Hooks.once("setup", () => {
   session.onTextEditingChange = (id) => a.renderer?.setEditingText(id);
   session.onTransientChange = (ids) => a.renderer?.setTransient(ids);
   session.onRefresh = () => a.renderer?.refresh();
+  session.onLayersChange = () => a.renderer?.syncLayers();
+  session.onLayerPreview = (p) => a.renderer?.setLayerPreview(p);
   session.media.onDisplay = (key, data) => a.renderer?.media.show(key, data);
   session.onChange(() => {
     a.cursor.refresh();
-    a.palette.show(paletteWanted(a));
+    const wantPalette = paletteWanted(a);
+    a.palette.show(wantPalette);
+    a.layersPanel.show(wantPalette && session.prefs.layersPanelOpen && !!session.map());
     if (layer()?.active) syncControlTool(session.prefs.tool);
   });
   session.log = (text, data) => {
@@ -186,6 +199,7 @@ Hooks.on("canvasTearDown", () => {
   app.debug.attach(null);
   app.session.detach();
   app.palette.show(false);
+  app.layersPanel.show(false);
   app.cursor.hide();
   app.guides.setActive(false);
   app.names.update(false, true);
@@ -240,6 +254,11 @@ const api = {
   },
   /** Hide or show every scribble for this client. */
   setHidden,
+  /** Show or hide the Layers panel. */
+  toggleLayersPanel: (open?: boolean) => {
+    const s = app?.session;
+    if (s) s.setPrefs({ layersPanelOpen: open ?? !s.prefs.layersPanelOpen });
+  },
 };
 
 export type CanvasScribbleApi = typeof api;

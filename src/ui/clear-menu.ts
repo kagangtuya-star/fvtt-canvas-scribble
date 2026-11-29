@@ -25,6 +25,7 @@ const SCOPES: ScopeInfo[] = [
   { scope: "allTemp", icon: "fa-solid fa-users", risky: true },
   { scope: "minePermanent", icon: "fa-solid fa-thumbtack", risky: true },
   { scope: "permanent", icon: "fa-solid fa-dumpster", risky: true },
+  { scope: "layer", icon: "fa-solid fa-layer-group", risky: true },
   { scope: "media", icon: "fa-solid fa-paintbrush", risky: true },
 ];
 

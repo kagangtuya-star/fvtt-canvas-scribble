@@ -17,7 +17,9 @@ export type Action =
   /** Erase/clear other users' items. */
   | "manage"
   /** Wet-media painting (simulated, baked into the Scene by the GM). */
-  | "media";
+  | "media"
+  /** Create, reorder, modify or delete map layers, groups and masks. */
+  | "layers";
 
 export type PermissionThresholds = Record<Action, number>;
 
@@ -27,6 +29,7 @@ export const DEFAULT_THRESHOLDS: PermissionThresholds = {
   permanent: ROLES.TRUSTED,
   manage: ROLES.ASSISTANT,
   media: ROLES.TRUSTED,
+  layers: ROLES.ASSISTANT,
 };
 
 export function allowed(role: number, action: Action, thresholds: PermissionThresholds): boolean {

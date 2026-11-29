@@ -217,6 +217,58 @@ export function registerKeybindings(getSession: () => Session | null, ui: { onHo
     },
   });
 
+  register("newLayer", {
+    name: k("Keys.NewLayer.Name"),
+    hint: k("Keys.NewLayer.Hint"),
+    editable: [],
+    precedence: PRIORITY,
+    onDown: () => {
+      const s = getSession();
+      if (!s?.scene || !layerActive()) return false;
+      return !!s.createLayer({ kind: "layer" });
+    },
+  });
+
+  register("toggleClip", {
+    name: k("Keys.ToggleClip.Name"),
+    hint: k("Keys.ToggleClip.Hint"),
+    editable: [],
+    precedence: PRIORITY,
+    onDown: () => {
+      const s = getSession();
+      if (!s?.scene || !layerActive()) return false;
+      const cur = s.layers.get(s.activeLayerId);
+      if (!cur) return false;
+      return !!s.updateLayer(cur.id, { clip: !cur.clip });
+    },
+  });
+
+  register("toggleAlphaLock", {
+    name: k("Keys.ToggleAlphaLock.Name"),
+    hint: k("Keys.ToggleAlphaLock.Hint"),
+    editable: [],
+    precedence: PRIORITY,
+    onDown: () => {
+      const s = getSession();
+      if (!s?.scene || !layerActive()) return false;
+      const cur = s.layers.get(s.activeLayerId);
+      if (!cur || cur.kind !== "layer") return false;
+      return !!s.updateLayer(cur.id, { alock: !cur.alock });
+    },
+  });
+
+  register("toggleLayersPanel", {
+    name: k("Keys.ToggleLayersPanel.Name"),
+    editable: [],
+    precedence: NORMAL,
+    onDown: () => {
+      const s = getSession();
+      if (!s?.scene) return false;
+      s.setPrefs({ layersPanelOpen: !s.prefs.layersPanelOpen });
+      return true;
+    },
+  });
+
   // Safety net for hold keys: keyup by physical code and focus loss.
   window.addEventListener(
     "keyup",

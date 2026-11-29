@@ -115,6 +115,12 @@ export interface Prefs {
   /** Select tool region and matching. */
   selectShape: SelectShape;
   selectMatch: SelectMatch;
+  /** Restrict select / erase hit tests to the active map layer. */
+  selectCurrentLayer: boolean;
+  /** Floating position of the layers panel, or null = default corner. */
+  layersPanel: { x: number; y: number } | null;
+  /** Whether the layers panel is open. */
+  layersPanelOpen: boolean;
   /** Snap shapes, lines and pixel strokes to the Foundry map grid. */
   gridSnap: boolean;
   /** Hand-drawn roughness for shapes & areas (0 = crisp, 0.5..3 = roughjs sketch). */
@@ -200,6 +206,9 @@ export const DEFAULT_PREFS: Prefs = {
   rulers: true,
   selectShape: "rect",
   selectMatch: "touch",
+  selectCurrentLayer: false,
+  layersPanel: null,
+  layersPanelOpen: false,
   gridSnap: false,
   roughness: 0,
   fillPattern: "solid",
@@ -344,6 +353,13 @@ export function normalizePrefs(raw: unknown): Prefs {
     r.palette && typeof r.palette === "object" && Number.isFinite(r.palette.x) && Number.isFinite(r.palette.y)
       ? { x: Math.round(r.palette.x), y: Math.round(r.palette.y) }
       : null;
+  const layersPanel =
+    r.layersPanel &&
+    typeof r.layersPanel === "object" &&
+    Number.isFinite(r.layersPanel.x) &&
+    Number.isFinite(r.layersPanel.y)
+      ? { x: Math.round(r.layersPanel.x), y: Math.round(r.layersPanel.y) }
+      : null;
 
   return {
     mode: r.mode === "map" ? "map" : "screen",
@@ -376,6 +392,9 @@ export function normalizePrefs(raw: unknown): Prefs {
     rulers: bool(r.rulers, d.rulers),
     selectShape: pick(r.selectShape, SELECT_SHAPES, d.selectShape),
     selectMatch: r.selectMatch === "contain" ? "contain" : "touch",
+    selectCurrentLayer: bool(r.selectCurrentLayer, d.selectCurrentLayer),
+    layersPanel,
+    layersPanelOpen: bool(r.layersPanelOpen, d.layersPanelOpen),
     gridSnap: bool(r.gridSnap, d.gridSnap),
     roughness: numIn(r.roughness, 0, 3, d.roughness),
     fillPattern: pick(r.fillPattern, FILL_PATTERNS, d.fillPattern),

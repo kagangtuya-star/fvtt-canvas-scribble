@@ -92,6 +92,40 @@ const dynamic = {
   ],
   BrushCat: ["ink", "flat", "dry", "wet", "fx"],
   Blend: ["normal", "multiply", "screen", "overlay", "lighter"],
+  LayerBlend: [
+    "pass",
+    "normal",
+    "multiply",
+    "screen",
+    "add",
+    "overlay",
+    "darken",
+    "lighten",
+    "colorDodge",
+    "colorBurn",
+    "hardLight",
+    "softLight",
+    "difference",
+    "exclusion",
+    "hue",
+    "saturation",
+    "color",
+    "luminosity",
+  ],
+  "Layers.MergeDisabled": [
+    "base",
+    "group",
+    "blend",
+    "opacity",
+    "mask",
+    "clip",
+    "noTarget",
+    "targetGroup",
+    "locked",
+    "visibility",
+    "alphaLock",
+    "order",
+  ],
   AngleMode: ["fixed", "follow", "tilt", "twist"],
   FillPattern: ["solid", "hachure", "crossHatch", "dots"],
   Stabilizer: ["off", "lazy", "average"],
@@ -124,10 +158,10 @@ const dynamic = {
 for (const [group, ids] of Object.entries(dynamic)) for (const id of ids) used.add(`${group}.${cap(id)}`);
 for (const m of ["screen", "map"]) for (const leaf of ["Name", "Hint"]) used.add(`Mode.${cap(m)}.${leaf}`);
 for (const l of ["below", "above", "top"]) for (const leaf of ["Name", "Hint"]) used.add(`Layer.${cap(l)}.${leaf}`);
-for (const s of ["mine", "screen", "mapTemp", "allTemp", "minePermanent", "permanent", "media"]) {
+for (const s of ["mine", "screen", "mapTemp", "allTemp", "minePermanent", "permanent", "layer", "media"]) {
   for (const leaf of ["Name", "Hint"]) used.add(`Clear.${cap(s)}.${leaf}`);
 }
-for (const s of ["PermScreen", "PermMap", "PermPermanent", "PermManage", "PermMedia"])
+for (const s of ["PermScreen", "PermMap", "PermPermanent", "PermManage", "PermMedia", "PermLayers", "AdvancedBlend"])
   for (const leaf of ["Name", "Hint"]) used.add(`Settings.${s}.${leaf}`);
 for (const h of ["Screen", "Map", "Laser", "Eraser"])
   for (const leaf of ["Name", "Hint"]) used.add(`Keys.Hold${h}.${leaf}`);

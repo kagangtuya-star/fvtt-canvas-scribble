@@ -23,6 +23,7 @@ export const SETTING = {
   permPermanent: "permPermanent",
   permManage: "permManage",
   permMedia: "permMedia",
+  permLayers: "permLayers",
   mediaBudget: "mediaBudgetMB",
   mediaDrying: "mediaDrying",
   mediaPaper: "mediaPaper",
@@ -34,9 +35,11 @@ export const SETTING = {
   palette: "palette",
   confirmOwnClear: "confirmOwnClear",
   showNames: "showNames",
+  advancedBlend: "advancedBlend",
   debug: "debug",
   prefs: "prefs",
   guides: "guides",
+  layerUI: "layerUI",
 } as const;
 
 export type PressureSetting = "auto" | "simulate" | "never";
@@ -80,6 +83,7 @@ export function registerSettings(): void {
   role(SETTING.permPermanent, "PermPermanent", DEFAULT_THRESHOLDS.permanent);
   role(SETTING.permManage, "PermManage", DEFAULT_THRESHOLDS.manage);
   role(SETTING.permMedia, "PermMedia", DEFAULT_THRESHOLDS.media);
+  role(SETTING.permLayers, "PermLayers", DEFAULT_THRESHOLDS.layers);
   reg(SETTING.budget, {
     name: k("Settings.Budget.Name"),
     hint: k("Settings.Budget.Hint"),
@@ -200,6 +204,15 @@ export function registerSettings(): void {
     default: "auto",
     requiresReload: true,
   });
+  reg(SETTING.advancedBlend, {
+    name: k("Settings.AdvancedBlend.Name"),
+    hint: k("Settings.AdvancedBlend.Hint"),
+    scope: "client",
+    config: true,
+    type: Boolean,
+    default: false,
+    onChange: changed,
+  });
   reg(SETTING.debug, {
     name: k("Settings.Debug.Name"),
     hint: k("Settings.Debug.Hint"),
@@ -216,6 +229,12 @@ export function registerSettings(): void {
     default: {},
   });
   reg(SETTING.guides, {
+    scope: "client",
+    config: false,
+    type: Object,
+    default: {},
+  });
+  reg(SETTING.layerUI, {
     scope: "client",
     config: false,
     type: Object,
@@ -242,6 +261,7 @@ export function thresholds(): PermissionThresholds {
     permanent: n(SETTING.permPermanent, DEFAULT_THRESHOLDS.permanent),
     manage: n(SETTING.permManage, DEFAULT_THRESHOLDS.manage),
     media: n(SETTING.permMedia, DEFAULT_THRESHOLDS.media),
+    layers: n(SETTING.permLayers, DEFAULT_THRESHOLDS.layers),
   };
 }
 
@@ -268,6 +288,7 @@ export const followZoom = (): boolean => get(SETTING.followZoom) === true;
 export const paletteSetting = (): PaletteSetting => (get(SETTING.palette) as PaletteSetting) ?? "auto";
 export const confirmOwnClear = (): boolean => get(SETTING.confirmOwnClear) === true;
 export const showNames = (): boolean => get(SETTING.showNames) !== false;
+export const advancedBlend = (): boolean => get(SETTING.advancedBlend) === true;
 export const debugEnabled = (): boolean => get(SETTING.debug) === true;
 
 export function loadPrefs(): Prefs {
@@ -281,6 +302,7 @@ export function savePrefs(prefs: Prefs): void {
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     saveTimer = null;
+    if (typeof game === "undefined") return;
     void game.settings.set(MODULE_ID, SETTING.prefs, prefs).catch(() => undefined);
   }, 400);
 }
@@ -308,4 +330,59 @@ export function saveGuides(sceneId: string, guides: SceneGuides): void {
     pendingGuides.clear();
     void game.settings.set(MODULE_ID, SETTING.guides, all).catch(() => undefined);
   }, 400);
+}
+
+/** Per-scene local layer UI state (active layer id and locally hidden layer ids). */
+export interface SceneLayerUI {
+  active?: string;
+  hidden: string[];
+}
+
+const SCENE_LAYER_ID_RE = /^[A-Za-z0-9_-]{8,32}$/;
+
+function normalizeSceneLayerUI(raw: unknown): SceneLayerUI {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { hidden: [] };
+  const r = raw as Record<string, unknown>;
+  const active = typeof r.active === "string" && SCENE_LAYER_ID_RE.test(r.active) ? r.active : undefined;
+  const hidden = Array.isArray(r.hidden)
+    ? [...new Set(r.hidden.filter((v): v is string => typeof v === "string" && SCENE_LAYER_ID_RE.test(v)))].slice(
+        0,
+        256,
+      )
+    : [];
+  return active ? { active, hidden } : { hidden };
+}
+
+export function loadLayerUI(sceneId: string): SceneLayerUI {
+  const all = get(SETTING.layerUI);
+  return normalizeSceneLayerUI(all && typeof all === "object" ? (all as Record<string, unknown>)[sceneId] : undefined);
+}
+
+let layerUITimer: ReturnType<typeof setTimeout> | null = null;
+const pendingLayerUI = new Map<string, SceneLayerUI>();
+
+export function saveLayerUI(sceneId: string, state: SceneLayerUI): void {
+  pendingLayerUI.set(sceneId, state);
+  if (layerUITimer) clearTimeout(layerUITimer);
+  layerUITimer = setTimeout(() => {
+    layerUITimer = null;
+    if (typeof game === "undefined") {
+      pendingLayerUI.clear();
+      return;
+    }
+    const prev = get(SETTING.layerUI);
+    const all: Record<string, SceneLayerUI> = {};
+    if (prev && typeof prev === "object" && !Array.isArray(prev)) {
+      for (const [k, v] of Object.entries(prev as Record<string, unknown>).slice(-40)) {
+        const norm = normalizeSceneLayerUI(v);
+        if (norm.active || norm.hidden.length) all[k] = norm;
+      }
+    }
+    for (const [id, st] of pendingLayerUI) {
+      delete all[id];
+      if (st.active || st.hidden.length) all[id] = st;
+    }
+    pendingLayerUI.clear();
+    void game.settings.set(MODULE_ID, SETTING.layerUI, all).catch(() => undefined);
+  }, 300);
 }

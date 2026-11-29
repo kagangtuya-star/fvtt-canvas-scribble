@@ -62,6 +62,85 @@
       "Overlay": "Overlay",
       "Lighter": "Add (Glow)"
     },
+    "LayerBlend": {
+      "Pass": "Pass through",
+      "Normal": "Normal",
+      "Multiply": "Multiply",
+      "Screen": "Screen",
+      "Add": "Add (Linear Dodge)",
+      "Overlay": "Overlay",
+      "Darken": "Darken",
+      "Lighten": "Lighten",
+      "ColorDodge": "Color Dodge",
+      "ColorBurn": "Color Burn",
+      "HardLight": "Hard Light",
+      "SoftLight": "Soft Light",
+      "Difference": "Difference",
+      "Exclusion": "Exclusion",
+      "Hue": "Hue",
+      "Saturation": "Saturation",
+      "Color": "Color",
+      "Luminosity": "Luminosity"
+    },
+    "Layers": {
+      "Title": "Layers",
+      "Close": "Close layers panel",
+      "ActiveLayer": "Active layer",
+      "MaskChip": "{name} (Mask)",
+      "MediaName": "Wet paint",
+      "DefaultLayer": "Layer {n}",
+      "DefaultGroup": "Group {n}",
+      "CopyName": "{name} copy",
+      "EditingMask": "Editing mask: {name}",
+      "DoneMask": "Done",
+      "BlendSceneWarn": "Applies to module layers only (WebGL scene backdrop blend is disabled or unsupported)",
+      "Plane": "Stacking plane",
+      "MinRole": "Minimum role to draw on this layer",
+      "RoleDefault": "Default role",
+      "AudGMHint": "GM display only (display filter only — Scene flags remain readable by all clients)",
+      "AudAllHint": "Visible to everyone (click to limit display to GM only)",
+      "Visibility": "Toggle visibility",
+      "VisibilityHint": "Click: shared visibility · Alt+click: hide locally only",
+      "LocalVisibilityHint": "Click: hide or show locally (only for you)",
+      "ToggleGroup": "Expand / collapse group",
+      "Clipped": "Clipped to layer below",
+      "MaskLink": "Link mask to layer transforms",
+      "MaskUnlink": "Unlink mask from layer transforms",
+      "MaskThumbHint": "Click: paint mask · Alt+click: toggle mask on/off",
+      "AlphaLock": "Alpha lock (draw only inside existing pixels)",
+      "Lock": "Lock layer (prevent drawing, editing and erasing)",
+      "NewLayer": "New layer",
+      "NewGroup": "New group",
+      "AddMask": "Add layer mask",
+      "RemoveMask": "Remove layer mask",
+      "ToggleClip": "Toggle clipping mask",
+      "Duplicate": "Duplicate layer",
+      "MergeDown": "Merge down",
+      "SelectContents": "Select layer contents",
+      "Delete": "Delete layer",
+      "DeleteConfirm": "Delete “{name}” and its {count} mark(s)?",
+      "CurrentOnly": "Current layer only",
+      "MaskPalette": "Mask brush",
+      "MaskPaletteHint": "Black hides, white reveals, gray adjusts mask opacity.",
+      "MaskHide": "Hide (100%)",
+      "MaskHideSoft": "Hide (50%)",
+      "MaskRevealSoft": "Reveal (50%)",
+      "MaskReveal": "Reveal (100%)",
+      "MergeDisabled": {
+        "Base": "base layer cannot merge down",
+        "Group": "groups cannot merge down",
+        "Blend": "only normal blend layers can merge down",
+        "Opacity": "only 100% opaque layers can merge down",
+        "Mask": "remove masks before merging",
+        "Clip": "unclip layer first",
+        "NoTarget": "no layer below in this group/plane",
+        "TargetGroup": "cannot merge into a group",
+        "Locked": "layer or target is locked",
+        "Visibility": "layers have different visibility",
+        "AlphaLock": "merging would change alpha-locked content",
+        "Order": "merging would change stroke order"
+      }
+    },
     "AngleMode": {
       "Fixed": "Fixed angle",
       "Follow": "Follow stroke",
@@ -312,6 +391,10 @@
         "Name": "All permanent annotations",
         "Hint": "Every saved mark in this scene"
       },
+      "Layer": {
+        "Name": "Active layer",
+        "Hint": "Every mark and mask stroke on the active map layer"
+      },
       "Media": {
         "Name": "All wet-media paint",
         "Hint": "Every painted area of this scene"
@@ -345,7 +428,11 @@
       "MediaSaveFailed": "Paint has not been fully saved. Keep this page open and try Dry now again.",
       "MediaNoGM": "No GM is online: paint inputs are kept locally, but server autosave needs an active GM.",
       "TooManyRulers": "Ruler limit reached for this scene.",
-      "TransformPartial": "Some selected marks could not be transformed (no permission, or out of bounds)."
+      "TransformPartial": "Some selected marks could not be transformed (no permission, or out of bounds).",
+      "NoLayerPermission": "Your role cannot modify layers, groups or masks.",
+      "LayerLocked": "This layer is locked.",
+      "LayerRole": "Your role cannot draw on this layer.",
+      "TooManyLayers": "This scene has reached the maximum number of layers."
     },
     "Settings": {
       "PermScreen": {
@@ -405,6 +492,14 @@
       "PermMedia": {
         "Name": "Wet-media painting: minimum role",
         "Hint": "Who may use the Paint tool. Wet and dry paint are saved automatically by the GM's client in the world folder."
+      },
+      "PermLayers": {
+        "Name": "Manage layers: minimum role",
+        "Hint": "Who may create, reorder, rename, mask or change properties of map layers and groups."
+      },
+      "AdvancedBlend": {
+        "Name": "Experimental scene backdrop blend (WebGL)",
+        "Hint": "Enable WebGL framebuffer-copy blending for plane-level advanced blend modes (overlay, soft light, HSL, etc.). Unverified in real Foundry; off by default."
       },
       "MediaBudget": {
         "Name": "Paint storage per scene (MB)",
@@ -485,6 +580,21 @@
       },
       "SelectAll": {
         "Name": "Select all marks (select tool)"
+      },
+      "NewLayer": {
+        "Name": "New map layer",
+        "Hint": "Create a new map layer above the active layer (unbound by default)."
+      },
+      "ToggleClip": {
+        "Name": "Toggle clipping mask",
+        "Hint": "Clip or unclip the active layer to the layer below (unbound by default)."
+      },
+      "ToggleAlphaLock": {
+        "Name": "Toggle Alpha lock",
+        "Hint": "Lock or unlock transparency on the active layer (unbound by default)."
+      },
+      "ToggleLayersPanel": {
+        "Name": "Toggle Layers panel"
       }
     },
     "Media": {

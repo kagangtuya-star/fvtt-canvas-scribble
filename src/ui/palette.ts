@@ -62,6 +62,8 @@ const labeled = (label: string, value: string) => tf("Palette.Labeled", { label,
 export interface PaletteHooks {
   openClearMenu(anchor: HTMLElement): void;
   hidden(): boolean;
+  toggleLayersPanel(): void;
+  layersPanelOpen(): boolean;
 }
 
 export class Palette {
@@ -338,22 +340,24 @@ export class Palette {
       );
       style.append(lifeBtn);
     }
-    if (
-      mode === "map" &&
-      tool !== "laser" &&
-      tool !== "eraser" &&
-      tool !== "select" &&
-      tool !== "eyedropper" &&
-      tool !== "paint"
-    ) {
+    if (mode === "map" && tool !== "laser" && tool !== "eyedropper") {
       const permanent = s.lifetimeFor("map") === 0;
-      const layer = permanent ? p.layer.permanent : p.layer.temporary;
-      const layerBtn = iconButton(
-        LAYER_ICON[layer],
-        labeled(t("Palette.Layer"), t(`Layer.${cap(layer)}.Name`)),
-        (e) => togglePopover(e.currentTarget as HTMLElement, () => this.#layerMenu(), { label: t("Palette.Layer") }),
-        { extra: "cs-chip", data: { pop: "layer" } },
+      const drawLayer = s.drawingLayer(permanent);
+      const editingMask = !!s.editingMaskLid;
+      const label = editingMask ? tf("Layers.MaskChip", { name: drawLayer.name }) : drawLayer.name;
+      const layerBtn = h(
+        "button",
+        {
+          type: "button",
+          class: `ui-control cs-btn cs-chip-text cs-layer-chip ${editingMask ? "mask-mode" : ""}`,
+          "aria-label": labeled(t("Layers.ActiveLayer"), label),
+          "aria-pressed": String(this.#hooks.layersPanelOpen()),
+          "data-tooltip": labeled(t("Layers.ActiveLayer"), label),
+        },
+        icon(editingMask ? "fa-solid fa-mask" : LAYER_ICON[drawLayer.plane]),
+        h("span", { class: "cs-layer-chip-name", inert: true }, label),
       );
+      layerBtn.addEventListener("click", () => this.#hooks.toggleLayersPanel());
       style.append(layerBtn);
     }
     bar.append(style);
@@ -482,6 +486,12 @@ export class Palette {
             s.setPrefs({ eraserHardness: p.eraserHardness < 0.9 ? 1 : 0.3 }),
           );
         }
+        if (s.effective().mode === "map") {
+          group.append(h("span", { class: "cs-sep" }));
+          opt("fa-solid fa-layer-group", t("Layers.CurrentOnly"), p.selectCurrentLayer, () =>
+            s.setPrefs({ selectCurrentLayer: !p.selectCurrentLayer }),
+          );
+        }
         break;
       case "paint":
         for (const id of MEDIA_BRUSH_IDS) {
@@ -509,6 +519,12 @@ export class Palette {
         group.append(
           iconButton("fa-solid fa-check-double", t("Select.All"), () => s.selectAll(), { extra: "cs-select-all" }),
         );
+        if (s.effective().mode === "map") {
+          group.append(h("span", { class: "cs-sep" }));
+          opt("fa-solid fa-layer-group", t("Layers.CurrentOnly"), p.selectCurrentLayer, () =>
+            s.setPrefs({ selectCurrentLayer: !p.selectCurrentLayer }),
+          );
+        }
         break;
       default:
         return null;
@@ -549,6 +565,44 @@ export class Palette {
     const p = s.prefs;
     const current = s.color();
     const wrap = h("div", { class: "cs-colors" });
+    if (s.editingMaskLid) {
+      wrap.append(h("span", { class: "cs-label" }, t("Layers.MaskPalette")));
+      const grid = h("div", { class: "cs-color-grid cs-mask-grid" });
+      const maskSwatches: [string, string][] = [
+        ["#000000", t("Layers.MaskHide")],
+        ["#404040", t("Layers.MaskHideSoft")],
+        ["#bfbfbf", t("Layers.MaskRevealSoft")],
+        ["#ffffff", t("Layers.MaskReveal")],
+      ];
+      for (const [val, label] of maskSwatches) {
+        const b = h("button", {
+          type: "button",
+          class: `cs-color ${current === val ? "active" : ""}`,
+          style: `--cs-color:${val}`,
+          "aria-label": label,
+          "data-tooltip": label,
+        });
+        b.addEventListener("click", () => s.setPrefs({ color: val }));
+        grid.append(b);
+      }
+      wrap.append(
+        grid,
+        h("p", { class: "cs-hint" }, t("Layers.MaskPaletteHint")),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "cs-preset",
+            onclick: () => {
+              s.setEditingMask(null);
+              Popover.closeAll();
+            },
+          },
+          t("Layers.DoneMask"),
+        ),
+      );
+      return wrap;
+    }
     const swatch = (c: string | null, label: string) => {
       const value = c ?? userColor(game.user);
       const b = h("button", {
@@ -908,38 +962,6 @@ export class Palette {
     );
     if (mode === "map" && !s.can("permanent")) wrap.append(h("p", { class: "cs-hint" }, t("Lifetime.NoPermanent")));
     return wrap;
-  }
-
-  #layerMenu(): HTMLElement {
-    const s = this.#session;
-    const p = s.prefs;
-    const permanent = s.lifetimeFor("map") === 0;
-    const current = permanent ? p.layer.permanent : p.layer.temporary;
-    const list = h("div", { class: "cs-menu" });
-    list.append(h("span", { class: "cs-label" }, t(permanent ? "Layer.ForPermanent" : "Layer.ForTemporary")));
-    for (const layer of ["below", "above", "top"] as const) {
-      const b = h(
-        "button",
-        {
-          type: "button",
-          class: `cs-menu-item ${current === layer ? "active" : ""}`,
-          "aria-pressed": String(current === layer),
-        },
-        icon(LAYER_ICON[layer]),
-        h(
-          "span",
-          { class: "cs-item-text" },
-          h("strong", {}, t(`Layer.${cap(layer)}.Name`)),
-          h("small", {}, t(`Layer.${cap(layer)}.Hint`)),
-        ),
-      );
-      b.addEventListener("click", () => {
-        s.setPrefs({ layer: { ...p.layer, [permanent ? "permanent" : "temporary"]: layer } });
-        Popover.closeAll();
-      });
-      list.append(b);
-    }
-    return list;
   }
 
   destroy(): void {

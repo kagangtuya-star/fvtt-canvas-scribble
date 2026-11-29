@@ -62,6 +62,85 @@
       "Overlay": "叠加",
       "Lighter": "线性减淡（发光）"
     },
+    "LayerBlend": {
+      "Pass": "穿透",
+      "Normal": "正常",
+      "Multiply": "正片叠底",
+      "Screen": "滤色",
+      "Add": "相加（线性减淡）",
+      "Overlay": "叠加",
+      "Darken": "变暗",
+      "Lighten": "变亮",
+      "ColorDodge": "颜色减淡",
+      "ColorBurn": "颜色加深",
+      "HardLight": "强光",
+      "SoftLight": "柔光",
+      "Difference": "差值",
+      "Exclusion": "排除",
+      "Hue": "色相",
+      "Saturation": "饱和度",
+      "Color": "颜色",
+      "Luminosity": "明度"
+    },
+    "Layers": {
+      "Title": "图层",
+      "Close": "关闭图层面板",
+      "ActiveLayer": "当前图层",
+      "MaskChip": "{name}（蒙版）",
+      "MediaName": "湿颜料",
+      "DefaultLayer": "图层 {n}",
+      "DefaultGroup": "图层组 {n}",
+      "CopyName": "{name} 副本",
+      "EditingMask": "正在编辑蒙版：{name}",
+      "DoneMask": "完成",
+      "BlendSceneWarn": "仅对本模块内容生效（WebGL 场景背景混合已关闭或不受支持）",
+      "Plane": "堆叠平面",
+      "MinRole": "可在此层绘制的最低角色",
+      "RoleDefault": "默认角色",
+      "AudGMHint": "仅 GM 显示（仅显示过滤，Scene flags 仍对所有客户端可读，非保密手段）",
+      "AudAllHint": "所有人可见（点击切换为仅 GM 显示）",
+      "Visibility": "切换可见性",
+      "VisibilityHint": "单击：共享可见性 · Alt+单击：仅本地隐藏",
+      "LocalVisibilityHint": "单击：本地隐藏或显示（仅自己可见）",
+      "ToggleGroup": "展开 / 折叠图层组",
+      "Clipped": "剪贴到下方图层",
+      "MaskLink": "链接蒙版与图层变换",
+      "MaskUnlink": "取消蒙版与图层变换链接",
+      "MaskThumbHint": "单击：绘制蒙版 · Alt+单击：启用 / 禁用蒙版",
+      "AlphaLock": "Alpha 锁定（仅在已有像素内绘制）",
+      "Lock": "锁定图层（禁止绘制、编辑与擦除）",
+      "NewLayer": "新建图层",
+      "NewGroup": "新建图层组",
+      "AddMask": "添加图层蒙版",
+      "RemoveMask": "移除图层蒙版",
+      "ToggleClip": "切换剪贴图层",
+      "Duplicate": "复制图层",
+      "MergeDown": "合并到下层",
+      "SelectContents": "选择图层内容",
+      "Delete": "删除图层",
+      "DeleteConfirm": "确定删除“{name}”及其包含的 {count} 个标记吗？",
+      "CurrentOnly": "仅当前层",
+      "MaskPalette": "蒙版画笔",
+      "MaskPaletteHint": "黑色隐藏，白色显示，灰色调整蒙版不透明度。",
+      "MaskHide": "隐藏（100%）",
+      "MaskHideSoft": "隐藏（50%）",
+      "MaskRevealSoft": "显示（50%）",
+      "MaskReveal": "显示（100%）",
+      "MergeDisabled": {
+        "Base": "基础层不能向下合并",
+        "Group": "图层组不能向下合并",
+        "Blend": "仅正常混合模式的图层可向下合并",
+        "Opacity": "仅 100% 不透明度的图层可向下合并",
+        "Mask": "请先移除蒙版",
+        "Clip": "请先取消剪贴",
+        "NoTarget": "下方没有可合并的兄弟图层",
+        "TargetGroup": "不能合并到图层组中",
+        "Locked": "当前图层或目标图层已锁定",
+        "Visibility": "两个图层的可见性不同",
+        "AlphaLock": "合并会改变 Alpha 锁定内容",
+        "Order": "合并会改变笔画叠放顺序"
+      }
+    },
     "AngleMode": {
       "Fixed": "固定角度",
       "Follow": "跟随轨迹",
@@ -312,6 +391,10 @@
         "Name": "全部永久标注",
         "Hint": "此场景保存的所有标记"
       },
+      "Layer": {
+        "Name": "当前图层",
+        "Hint": "当前地图图层中的所有标记与蒙版笔画"
+      },
       "Media": {
         "Name": "全部湿介质颜料",
         "Hint": "本场景所有上过颜料的区域"
@@ -345,7 +428,11 @@
       "MediaSaveFailed": "颜料尚未完整保存，请保留当前页面并再次点击“立即晾干”。",
       "MediaNoGM": "没有 GM 在线：笔画会记录在本地，但服务器自动保存需要在线的活动 GM。",
       "TooManyRulers": "本场景的标尺数量已达上限。",
-      "TransformPartial": "部分选中的标记无法变换（无权限或超出范围）。"
+      "TransformPartial": "部分选中的标记无法变换（无权限或超出范围）。",
+      "NoLayerPermission": "你的角色不能修改图层、图层组或蒙版。",
+      "LayerLocked": "该图层已锁定。",
+      "LayerRole": "你的角色不能在此图层上绘制。",
+      "TooManyLayers": "本场景的图层数量已达上限。"
     },
     "Settings": {
       "PermScreen": {
@@ -405,6 +492,14 @@
       "PermMedia": {
         "Name": "湿介质绘画：最低角色",
         "Hint": "谁可以使用绘画工具。湿颜料和干颜料均由 GM 客户端自动保存在世界目录中。"
+      },
+      "PermLayers": {
+        "Name": "管理图层：最低角色",
+        "Hint": "允许创建、排序、改名、添加蒙版或修改地图图层与图层组属性的角色。"
+      },
+      "AdvancedBlend": {
+        "Name": "实验性场景背景混合（WebGL）",
+        "Hint": "为平面级高级混合模式（叠加、柔光、HSL 等）启用 WebGL 帧缓冲拷贝混合。尚未在真实 Foundry 中验证，默认关闭。"
       },
       "MediaBudget": {
         "Name": "每个场景的颜料存储（MB）",
@@ -485,6 +580,21 @@
       },
       "SelectAll": {
         "Name": "全选标记（选择工具）"
+      },
+      "NewLayer": {
+        "Name": "新建地图图层",
+        "Hint": "在当前图层上方新建一个地图图层（默认未绑定按键）。"
+      },
+      "ToggleClip": {
+        "Name": "切换剪贴图层",
+        "Hint": "将当前图层剪贴到下方图层或取消剪贴（默认未绑定按键）。"
+      },
+      "ToggleAlphaLock": {
+        "Name": "切换 Alpha 锁定",
+        "Hint": "开启或关闭当前图层的 Alpha 锁定（默认未绑定按键）。"
+      },
+      "ToggleLayersPanel": {
+        "Name": "显示 / 隐藏图层面板"
       }
     },
     "Media": {

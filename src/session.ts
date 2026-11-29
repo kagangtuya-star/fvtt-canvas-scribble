@@ -3,6 +3,7 @@ import type { StrokeConstraint } from "./assist/constraint.ts";
 import { emptyGuides, GUIDE_LIMITS, normalizeRuler } from "./assist/guides-model.ts";
 import type { Ruler, SceneGuides } from "./assist/guides-model.ts";
 import { BRUSHES, diffBrushOverride, resolveBrushParams } from "./brush/brushes.ts";
+import { effectiveBlend } from "./brush/paint.ts";
 import type { PressureMode } from "./brush/recorder.ts";
 import type { Modifiers } from "./brush/shapes.ts";
 import { LIMITS, PENDING_TIMEOUT_MS } from "./constants.ts";
@@ -21,6 +22,19 @@ import { affineOf, conjugate, IDENTITY } from "./core/matrix.ts";
 import type { Mat3, Pt } from "./core/matrix.ts";
 import type { Command, HistoryExecutor } from "./core/history.ts";
 import { goneAt } from "./core/lifetime.ts";
+import {
+  BASE_LAYER_ID,
+  MEDIA_LAYER_ID,
+  basePlaneOf,
+  generateKeyBetween,
+  isBaseLayerId,
+  isMediaLayerId,
+  LayerTree,
+  sanitizeLayer,
+  sanitizeTree,
+  toWireLayer,
+} from "./core/layers.ts";
+import type { LayerBlend, LayerNode, MergeDownCheck } from "./core/layers.ts";
 import { allowed, mayModify, ROLES } from "./core/permissions.ts";
 import type { Action } from "./core/permissions.ts";
 import { inExtent, sanitizeItem, toWire, zKindOf } from "./core/sanitize.ts";
@@ -31,9 +45,9 @@ import type { Entry, EntryState } from "./core/store.ts";
 import { cleanText, layoutText } from "./core/text-layout.ts";
 import { SCHEMA_VERSION } from "./core/types.ts";
 import type { BrushId, EraseMask, Kind, MapLayer, Mode, ScribbleItem, WireItem } from "./core/types.ts";
-import { randomId } from "./core/util.ts";
+import { luminance, randomId } from "./core/util.ts";
 import { activeGM, userColor, viewedLevel } from "./foundry/compat.ts";
-import { readStored, rawItems, sceneRef, SceneWriter } from "./foundry/persistence.ts";
+import { rawItems, rawLayers, readStored, readStoredLayer, sceneRef, SceneWriter } from "./foundry/persistence.ts";
 import * as settings from "./foundry/settings.ts";
 import { t, tf } from "./i18n.ts";
 import { MEDIA_BRUSHES, resolveMediaParams } from "./media/brushes.ts";
@@ -42,8 +56,8 @@ import type { MediaMessage } from "./media/controller.ts";
 import { MAX_MEDIA_SIZE } from "./media/ops.ts";
 import { LiveSender, Net } from "./net/net.ts";
 import type { Inbound, SocketLike } from "./net/net.ts";
-import { MAX_UPDATE_BATCH } from "./net/protocol.ts";
-import type { ClearScope, Message } from "./net/protocol.ts";
+import { MAX_LAYER_BATCH, MAX_UPDATE_BATCH } from "./net/protocol.ts";
+import type { ClearScope, LayerDeleteItems, Message } from "./net/protocol.ts";
 import type { RenderHost } from "./render/renderer.ts";
 import {
   activeBrushId,
@@ -184,6 +198,23 @@ export class Session implements ToolHost, RenderHost {
   onTextRequest: ((req: TextRequest) => void) | null = null;
   /** Renderer refresh hook (filter or layer policy changed). */
   onRefresh: (() => void) | null = null;
+  /** Renderer hook when the layer tree, visibility or local-hidden state changes. */
+  onLayersChange: (() => void) | null = null;
+  /** Renderer hook for live opacity / blend slider drag preview (no tile rebuild). */
+  onLayerPreview: ((preview: { id: string; op?: number; blend?: LayerBlend } | null) => void) | null = null;
+  /** Validated layer tree for the viewed scene. */
+  layers: LayerTree = sanitizeTree([]);
+  /** Raw persisted / optimistic layer nodes of the viewed scene. */
+  readonly #rawLayers = new Map<string, LayerNode>();
+  /** Selected layer or group id in the Layers panel. */
+  activeLayerId: string = BASE_LAYER_ID.above;
+  #explicitActiveLayer = false;
+  /** Layer id whose mask is currently being painted, or null. */
+  editingMaskLid: string | null = null;
+  /** Client-only hidden layer ids for the viewed scene (Alt+click eye). */
+  readonly localHidden = new Set<string>();
+  /** Active slider drag preview state. */
+  layerPreview: { id: string; op?: number; blend?: LayerBlend } | null = null;
   /** Debug logger (debug setting). */
   log: (text: string, data?: unknown) => void = () => undefined;
 
@@ -266,6 +297,20 @@ export class Session implements ToolHost, RenderHost {
     this.guides = settings.loadGuides(scene.id);
     this.#level = viewedLevel();
     this.rebuildSpaces();
+    const ui = settings.loadLayerUI(scene.id);
+    this.localHidden.clear();
+    for (const id of ui.hidden) this.localHidden.add(id);
+    this.syncStoredLayers();
+    if (ui.active && (this.layers.has(ui.active) || isMediaLayerId(ui.active))) {
+      this.activeLayerId = ui.active;
+      this.#explicitActiveLayer = true;
+    } else {
+      const defPlane = this.lifetimeFor("map") === 0 ? this.prefs.layer.permanent : this.prefs.layer.temporary;
+      this.activeLayerId = BASE_LAYER_ID[defPlane];
+      this.#explicitActiveLayer = false;
+    }
+    this.editingMaskLid = null;
+    this.layerPreview = null;
     this.syncStored();
     if (stash) {
       const now = this.now();
@@ -289,6 +334,12 @@ export class Session implements ToolHost, RenderHost {
     this.#frame = null;
     this.guides = emptyGuides();
     this.rulerEdit = false;
+    this.#rawLayers.clear();
+    this.layers = sanitizeTree([]);
+    this.localHidden.clear();
+    this.editingMaskLid = null;
+    this.layerPreview = null;
+    this.#explicitActiveLayer = false;
     this.#live.clear();
     for (const timer of this.#pendingTimers.values()) clearTimeout(timer);
     this.#pendingTimers.clear();
@@ -343,13 +394,17 @@ export class Session implements ToolHost, RenderHost {
     const scene = this.scene;
     if (!scene) return;
     const raw = rawItems(scene);
+    const relay = this.isRelay;
     const now = this.now();
     const present = new Set<string>();
     for (const [id, data] of Object.entries(raw)) {
       if (!data || typeof data !== "object") continue;
+      if (relay && !this.writer.currentItem(scene, id)) continue;
       present.add(id);
       const existing = this.store.get(id);
       const w = data as Partial<WireItem>;
+      const queued = relay ? this.writer.queued(scene, id) : undefined;
+      if (queued && queued.revision !== w.revision) continue;
       if (
         existing?.state === "stored" &&
         existing.item.revision === w.revision &&
@@ -362,8 +417,51 @@ export class Session implements ToolHost, RenderHost {
       this.#clearPending(id);
     }
     for (const entry of [...this.store.values()]) {
-      if (entry.state === "stored" && !present.has(entry.item.id)) this.store.remove(entry.item.id);
+      if (
+        entry.state === "stored" &&
+        !present.has(entry.item.id) &&
+        !(relay && this.writer.queued(scene, entry.item.id))
+      )
+        this.store.remove(entry.item.id);
     }
+  }
+
+  /** Read Scene layer flags into the validated layer tree. */
+  syncStoredLayers(): void {
+    const scene = this.scene;
+    if (!scene) return;
+    const raw = this.isRelay ? this.writer.currentLayers(scene) : Object.entries(rawLayers(scene));
+    this.#rawLayers.clear();
+    for (const [id, data] of raw) {
+      if (!data || typeof data !== "object") continue;
+      const node = readStoredLayer(id, data);
+      if (node) this.#rawLayers.set(id, node);
+    }
+    this.#rebuildLayerTree();
+  }
+
+  #rebuildLayerTree(): void {
+    const baseNames: Partial<Record<MapLayer, string>> = {
+      below: t("Layer.Below.Name"),
+      above: t("Layer.Above.Name"),
+      top: t("Layer.Top.Name"),
+    };
+    this.layers = sanitizeTree(this.#rawLayers.values(), baseNames, t("Layers.MediaName"));
+    if (this.editingMaskLid && !this.layers.get(this.editingMaskLid)?.mask) this.editingMaskLid = null;
+    if (this.#explicitActiveLayer && !this.layers.has(this.activeLayerId) && !isMediaLayerId(this.activeLayerId)) {
+      const defPlane = this.lifetimeFor("map") === 0 ? this.prefs.layer.permanent : this.prefs.layer.temporary;
+      this.activeLayerId = BASE_LAYER_ID[defPlane];
+      this.#explicitActiveLayer = false;
+    }
+    this.onLayersChange?.();
+  }
+
+  #saveLayerUI(): void {
+    if (!this.scene) return;
+    settings.saveLayerUI(this.scene.id, {
+      active: this.#explicitActiveLayer ? this.activeLayerId : undefined,
+      hidden: [...this.localHidden],
+    });
   }
 
   /** Scene document changed. */
@@ -374,7 +472,15 @@ export class Session implements ToolHost, RenderHost {
     const mine = Object.keys(flags).some((key) => key === "canvas-scribble" || key.startsWith("canvas-scribble"));
     if (!mine) return;
     if (flags["canvas-scribble"]?.ref) this.rebuildSpaces();
+    const hadLayerChange =
+      flags["canvas-scribble"]?.layers !== undefined ||
+      Object.keys(flags["canvas-scribble"] ?? {}).some((k) => k === "layers" || k.startsWith("-=layers"));
+    if (hadLayerChange) this.syncStoredLayers();
     this.syncStored();
+    if (hadLayerChange) {
+      this.onRefresh?.();
+      this.changed();
+    }
     this.media.onSceneUpdate(scene, changes);
   }
 
@@ -431,11 +537,159 @@ export class Session implements ToolHost, RenderHost {
   }
 
   layerOf(item: ScribbleItem): MapLayer {
-    if (item.layer === "top" && item.kind !== "laser" && settings.playerFog()) {
+    const plane = this.layers.planeOf(item.lid, item.layer);
+    if (plane === "top" && item.kind !== "laser" && settings.playerFog()) {
       const author = game.users.get(item.author);
       if (!author?.isGM) return "above";
     }
-    return item.layer;
+    return plane;
+  }
+
+  layerTree(): LayerTree {
+    return this.layers;
+  }
+
+  localHiddenLayers(): ReadonlySet<string> {
+    return this.localHidden;
+  }
+
+  isGMViewer(): boolean {
+    return !!game.user?.isGM || (game.user?.role ?? 0) >= ROLES.GAMEMASTER;
+  }
+
+  activeDrawLayerId(): string {
+    return this.drawingLayer().id;
+  }
+
+  editingMaskLayerId(): string | null {
+    return this.editingMaskLid;
+  }
+
+  previewLayerState(): { id: string; op?: number; blend?: LayerBlend } | null {
+    return this.layerPreview;
+  }
+
+  mediaOpacity(): number {
+    return this.layers.media.op;
+  }
+
+  mediaVisible(): boolean {
+    return this.layers.effectiveVisible(MEDIA_LAYER_ID, this.localHidden, this.isGMViewer());
+  }
+
+  advancedBlend(): boolean {
+    return settings.advancedBlend();
+  }
+
+  /** Effective drawable layer for new map marks (resolves groups to a child layer or base layer). */
+  drawingLayer(permanent?: boolean): LayerNode {
+    if (this.editingMaskLid) {
+      const m = this.layers.get(this.editingMaskLid);
+      if (m) return m;
+    }
+    if (this.#explicitActiveLayer) {
+      const selected = this.layers.get(this.activeLayerId);
+      if (selected) {
+        if (selected.kind === "layer") return selected;
+        // Group selected: pick its topmost layer descendant, else its plane's base layer.
+        const desc = this.layers.descendants(selected.id);
+        for (let i = desc.length - 1; i >= 0; i--) {
+          if (desc[i]!.kind === "layer") return desc[i]!;
+        }
+        return this.layers.get(BASE_LAYER_ID[selected.plane])!;
+      }
+    }
+    const perm = permanent ?? this.lifetimeFor("map") === 0;
+    const plane = perm ? this.prefs.layer.permanent : this.prefs.layer.temporary;
+    return this.layers.get(BASE_LAYER_ID[plane])!;
+  }
+
+  setActiveLayer(id: string): void {
+    if (!this.layers.has(id) && !isMediaLayerId(id)) return;
+    if (this.editingMaskLid && this.editingMaskLid !== id) this.editingMaskLid = null;
+    this.activeLayerId = id;
+    this.#explicitActiveLayer = true;
+    const node = this.layers.get(id);
+    if (node) {
+      const perm = this.lifetimeFor("map") === 0;
+      const key = perm ? "permanent" : "temporary";
+      if (this.prefs.layer[key] !== node.plane) {
+        this.prefs = normalizePrefs({ ...this.prefs, layer: { ...this.prefs.layer, [key]: node.plane } });
+        settings.savePrefs(this.prefs);
+      }
+    }
+    this.#saveLayerUI();
+    this.onLayersChange?.();
+    this.changed();
+  }
+
+  setEditingMask(lid: string | null): void {
+    if (lid === null) {
+      if (this.editingMaskLid === null) return;
+      this.editingMaskLid = null;
+      this.onLayersChange?.();
+      this.changed();
+      return;
+    }
+    if (!this.can("layers")) {
+      this.notify("warn", "Notify.NoLayerPermission");
+      return;
+    }
+    const node = this.layers.get(lid);
+    if (!node?.mask) return;
+    this.editingMaskLid = lid;
+    this.activeLayerId = lid;
+    this.#explicitActiveLayer = true;
+    this.onLayersChange?.();
+    this.changed();
+  }
+
+  toggleLocalHidden(id: string): void {
+    if (this.localHidden.has(id)) this.localHidden.delete(id);
+    else this.localHidden.add(id);
+    this.#saveLayerUI();
+    this.onLayersChange?.();
+    this.changed();
+  }
+
+  setLayerPreview(id: string | null, patch?: { op?: number; blend?: LayerBlend }): void {
+    this.layerPreview = id && patch ? { id, ...patch } : null;
+    this.onLayerPreview?.(this.layerPreview);
+  }
+
+  /** Check whether a user may draw/edit/erase items on `node` in `tree`. */
+  #checkLayerWrite(
+    tree: LayerTree,
+    node: LayerNode,
+    user: FoundryUser,
+    isMask: boolean,
+    explicitLid: boolean,
+  ): "ok" | "locked" | "role" | "maskPerm" | "fog" {
+    if (tree.effectiveLocked(node.id)) return "locked";
+    const minRole = tree.effectiveMinRole(node.id);
+    if (minRole !== undefined && !user.isGM && user.role < minRole) return "role";
+    if (isMask && !allowed(user.role, "layers", settings.thresholds())) return "maskPerm";
+    if (explicitLid && settings.playerFog() && !user.isGM && node.plane === "top") return "fog";
+    return "ok";
+  }
+
+  #mayWriteItemLayer(tree: LayerTree, item: ScribbleItem, user: FoundryUser): boolean {
+    if (item.mode !== "map" || item.kind === "laser") return true;
+    const maskNode = item.role === "mask" && item.lid ? tree.get(item.lid) : undefined;
+    const node = maskNode ?? tree.resolveItemLayer(item);
+    return this.#checkLayerWrite(tree, node, user, item.role === "mask", !!item.lid) === "ok";
+  }
+
+  /** Layer tree for any scene (the viewed scene uses the live tree; off-scene GM relay builds from flags + queue). */
+  #treeFor(scene: FoundryScene): LayerTree {
+    if (this.scene && scene.id === this.scene.id) return this.layers;
+    const map = new Map<string, LayerNode>();
+    const layers = this.isRelay ? this.writer.currentLayers(scene) : Object.entries(rawLayers(scene));
+    for (const [id, raw] of layers) {
+      const node = readStoredLayer(id, raw);
+      if (node) map.set(id, node);
+    }
+    return sanitizeTree(map.values());
   }
 
   space(mode: Mode): SpaceAdapter | null {
@@ -497,8 +751,25 @@ export class Session implements ToolHost, RenderHost {
       const ov = diffBrushOverride(brush, p.brushParams[brush.id]);
       if (ov) style.brush = ov;
     }
-    const layer: MapLayer = kind === "laser" ? "top" : permanent ? p.layer.permanent : p.layer.temporary;
-    const opacity = brush ? brushOpacity(p, brush.id) : 1;
+    const isMaskEdit = target.mode === "map" && kind !== "laser" && !!this.editingMaskLid && this.can("layers");
+    let targetNode = target.mode === "map" && kind !== "laser" ? this.drawingLayer(permanent) : null;
+    if (targetNode && !isMaskEdit && settings.playerFog() && !game.user.isGM && targetNode.plane === "top") {
+      // Non-GM players cannot write into top-plane layers when playerFog is enabled; redirect to above base layer.
+      targetNode = this.layers.get(BASE_LAYER_ID.above)!;
+    }
+    const layer: MapLayer =
+      kind === "laser" ? "top" : targetNode ? targetNode.plane : permanent ? p.layer.permanent : p.layer.temporary;
+    const rawColor = this.color();
+    let opacity = brush ? brushOpacity(p, brush.id) : 1;
+    if (isMaskEdit && targetNode) {
+      const lum = luminance(rawColor);
+      style.mop = lum < 0.5 ? "hide" : "reveal";
+      // Shades of gray modulate mask stroke opacity (pure black/white = 100%).
+      const strength = lum < 0.5 ? 1 - lum * 2 : (lum - 0.5) * 2;
+      opacity = Math.max(0.05, Math.min(1, opacity * Math.max(0.25, strength)));
+    } else if (targetNode?.alock) {
+      style.atop = true;
+    }
     const item: ScribbleItem = {
       schemaVersion: SCHEMA_VERSION,
       id: randomId(16),
@@ -507,18 +778,26 @@ export class Session implements ToolHost, RenderHost {
       mode: target.mode,
       kind,
       tool,
-      color: this.color(),
+      color: isMaskEdit ? (style.mop === "hide" ? "#000000" : "#ffffff") : rawColor,
       opacity,
       size,
       points,
       style,
       createdAt: now,
-      expiresAt: permanent ? null : now + life,
+      expiresAt: isMaskEdit ? null : permanent ? null : now + life,
       fadeDuration: kind === "laser" ? p.laserTrail : p.fade[target.mode],
       layer: target.mode === "screen" ? "top" : layer,
       visibility: "all",
       revision: 0,
     };
+    if (targetNode) {
+      if (isMaskEdit) {
+        item.lid = targetNode.id;
+        item.role = "mask";
+      } else if (targetNode.id !== BASE_LAYER_ID[targetNode.plane]) {
+        item.lid = targetNode.id;
+      }
+    }
     if (target.mode === "screen") item.anchor = target.anchor ?? [0, 0];
     else {
       const level = viewedLevel();
@@ -901,6 +1180,27 @@ export class Session implements ToolHost, RenderHost {
     }
     const target = this.#target(mode, s);
     if (!target) return false;
+    if (mode === "map" && tool !== "laser" && tool !== "eraser") {
+      const permanent = this.lifetimeFor("map") === 0;
+      const isMask = !!this.editingMaskLid;
+      let node = this.drawingLayer(permanent);
+      if (!isMask && settings.playerFog() && !game.user.isGM && node.plane === "top") {
+        node = this.layers.get(BASE_LAYER_ID.above)!;
+      }
+      const check = this.#checkLayerWrite(this.layers, node, game.user, isMask, false);
+      if (check === "locked") {
+        this.notify("warn", "Notify.LayerLocked");
+        return false;
+      }
+      if (check === "role") {
+        this.notify("warn", "Notify.LayerRole");
+        return false;
+      }
+      if (check === "maskPerm") {
+        this.notify("warn", "Notify.NoLayerPermission");
+        return false;
+      }
+    }
     const p = this.prefs;
     const ruler = (lineOnly = false) => this.#constraintFor(target, s, mods, lineOnly);
     switch (tool) {
@@ -1152,13 +1452,37 @@ export class Session implements ToolHost, RenderHost {
     return this.cancelGesture() || this.clearSelection();
   }
 
-  /** Select every item of the current mode the user may modify. */
+  /** Select every item of the current mode the user may modify (respects `selectCurrentLayer`). */
   selectAll(): number {
     const mode = this.effective().mode;
+    const onlyCur = mode === "map" && this.prefs.selectCurrentLayer;
+    const curLid = this.editingMaskLid ?? this.drawingLayer().id;
     this.selection.clear();
     for (const entry of this.store.values()) {
-      if (entry.item.mode === mode && entry.item.kind !== "laser" && this.#modifiable(entry))
-        this.selection.add(entry.item.id);
+      if (entry.item.mode !== mode || entry.item.kind === "laser" || !this.#modifiable(entry)) continue;
+      if (onlyCur && this.layers.resolveItemLayer(entry.item).id !== curLid) continue;
+      this.selection.add(entry.item.id);
+    }
+    this.#frame = null;
+    this.changed();
+    return this.selection.size;
+  }
+
+  /** Select all modifiable items on one layer (including linked mask items when transforming). */
+  selectLayerContents(lid: string): number {
+    const node = this.layers.get(lid);
+    if (!node || node.kind !== "layer") return 0;
+    this.selection.clear();
+    const includeMask = !!node.mask?.on && !!node.mask.link && this.can("layers");
+    for (const entry of this.store.values()) {
+      const it = entry.item;
+      if (it.mode !== "map" || it.kind === "laser") continue;
+      if (it.role === "mask") {
+        if (includeMask && it.lid === lid && this.#modifiable(entry, true)) this.selection.add(it.id);
+        continue;
+      }
+      if (this.layers.resolveItemLayer(it).id !== lid) continue;
+      if (this.#modifiable(entry)) this.selection.add(it.id);
     }
     this.#frame = null;
     this.changed();
@@ -1268,10 +1592,12 @@ export class Session implements ToolHost, RenderHost {
     void mods;
     const entries = this.selectedEntries();
     if (!entries.length) return false;
-    if (handle !== "pivot" && !entries.every((e) => this.#modifiable(e))) return false;
+    if (handle !== "pivot" && !entries.every((e) => this.#modifiable(e, e.item.role === "mask"))) return false;
     if (handle === "rotate" && entries.every((e) => e.item.kind === "text")) return false;
     const frame = this.selectionFrame();
     if (!frame) return false;
+    // Automatically include linked mask items when all non-mask items of a layer are selected.
+    const expanded = this.#withLinkedMasks(entries);
     if (handle === "width-left" || handle === "width-right") {
       const entry = entries.length === 1 ? entries[0]! : null;
       if (entry?.item.kind !== "text") return false;
@@ -1297,7 +1623,7 @@ export class Session implements ToolHost, RenderHost {
     this.#xform = {
       handle,
       mode: frame.mode,
-      originals: entries,
+      originals: expanded,
       start: state,
       now: state,
       origin,
@@ -1307,24 +1633,72 @@ export class Session implements ToolHost, RenderHost {
     return true;
   }
 
-  #modifiable(entry: Entry): boolean {
-    return (
-      entry.state !== "live" &&
-      entry.state !== "pending" &&
-      this.shows(entry.item) &&
-      (this.can(entry.item.mode) || this.can("manage")) &&
-      (entry.item.expiresAt === null || this.now() < goneAt(entry.item)) &&
-      mayModify(game.user.id, game.user.role, entry.item.author, settings.thresholds())
-    );
+  /** Expand a transform's originals with linked mask items when transforming an entire layer. */
+  #withLinkedMasks(entries: Entry[]): Entry[] {
+    if (!this.can("layers")) return entries;
+    const selectedIds = new Set(entries.map((e) => e.item.id));
+    const touchedLayers = new Set<string>();
+    for (const e of entries) {
+      if (e.item.mode === "map" && e.item.role !== "mask") touchedLayers.add(this.layers.resolveItemLayer(e.item).id);
+    }
+    const extra: Entry[] = [];
+    for (const lid of touchedLayers) {
+      const node = this.layers.get(lid);
+      if (!node?.mask?.on || !node.mask.link) continue;
+      let allSelected = true;
+      for (const e of this.store.values()) {
+        if (e.item.mode !== "map" || e.item.kind === "laser" || e.item.role === "mask") continue;
+        if (this.layers.resolveItemLayer(e.item).id === lid && !selectedIds.has(e.item.id)) {
+          allSelected = false;
+          break;
+        }
+      }
+      if (!allSelected) continue;
+      for (const e of this.store.values()) {
+        if (e.item.role === "mask" && e.item.lid === lid && !selectedIds.has(e.item.id) && this.#modifiable(e, true)) {
+          extra.push(e);
+        }
+      }
+    }
+    return extra.length ? [...entries, ...extra] : entries;
+  }
+
+  #modifiable(entry: Entry, allowLinkedMask = false): boolean {
+    if (
+      entry.state === "live" ||
+      entry.state === "pending" ||
+      !this.shows(entry.item) ||
+      !(this.can(entry.item.mode) || this.can("manage")) ||
+      (entry.item.expiresAt !== null && this.now() >= goneAt(entry.item)) ||
+      !mayModify(game.user.id, game.user.role, entry.item.author, settings.thresholds())
+    )
+      return false;
+    if (entry.item.mode === "map") {
+      if (entry.item.role === "mask") {
+        if (!this.can("layers")) return false;
+        if (!allowLinkedMask && this.editingMaskLid !== entry.item.lid) return false;
+      } else if (this.editingMaskLid) {
+        return false;
+      }
+      const node = this.layers.resolveItemLayer(entry.item);
+      if (!this.layers.effectiveVisible(node.id, this.localHidden, this.isGMViewer())) return false;
+      if (this.layers.effectiveLocked(node.id)) return false;
+      const minRole = this.layers.effectiveMinRole(node.id);
+      if (minRole !== undefined && !game.user.isGM && game.user.role < minRole) return false;
+    }
+    return true;
   }
 
   #selectHit(s: ClientSample): Entry | null {
     const list = this.store.ordered();
+    const onlyCur = this.prefs.selectCurrentLayer;
+    const curLid = this.editingMaskLid ?? this.drawingLayer().id;
     let hit: Entry | null = null;
     for (let i = list.length - 1; i >= 0; i--) {
       const e = list[i]!;
       const it = e.item;
       if (it.kind === "laser" || !this.#modifiable(e)) continue;
+      if (onlyCur && it.mode === "map" && this.layers.resolveItemLayer(it).id !== curLid) continue;
       const space = this.space(it.mode);
       if (!space) continue;
       const p = space.fromClient(s.cx, s.cy, it.anchor);
@@ -1429,9 +1803,12 @@ export class Session implements ToolHost, RenderHost {
     };
     const mode = this.selectionMode();
     if (r.op === "add" && mode && mode !== r.mode) this.selection.clear();
+    const onlyCur = r.mode === "map" && this.prefs.selectCurrentLayer;
+    const curLid = this.editingMaskLid ?? this.drawingLayer().id;
     for (const entry of this.store.values()) {
       const item = entry.item;
       if (item.mode !== r.mode || item.kind === "laser" || !this.space(item.mode) || !this.#modifiable(entry)) continue;
+      if (onlyCur && this.layers.resolveItemLayer(item).id !== curLid) continue;
       const reg = regionFor(item);
       if (!regionHit(entry, reg.poly, match, reg.bounds)) continue;
       if (r.op === "subtract") this.selection.delete(item.id);
@@ -1541,7 +1918,7 @@ export class Session implements ToolHost, RenderHost {
       const candidate = cur.item;
       const ctx = this.#ctx(scene, o.item.author, o.item.expiresAt === null);
       const item =
-        this.#modifiable(cur) &&
+        this.#modifiable(cur, cur.item.role === "mask") &&
         inExtent(candidate.points, candidate.mode, ctx) &&
         (candidate.erase ?? []).every((mask) => inExtent(mask.points, candidate.mode, ctx))
           ? sanitizeItem(toWire(candidate), { ...ctx, allowExpired: true })
@@ -1575,9 +1952,10 @@ export class Session implements ToolHost, RenderHost {
   transformSelection(m: Mat3): boolean {
     if (this.#xform || !changesItems(m)) return false;
     const frame = this.selectionFrame();
-    if (!frame || !frame.entries.every((e) => this.#modifiable(e))) return false;
-    this.#previewTransform(frame.entries, m);
-    this.#commitTransform(frame.entries, transformFrame(frame, m));
+    if (!frame || !frame.entries.every((e) => this.#modifiable(e, e.item.role === "mask"))) return false;
+    const entries = this.#withLinkedMasks(frame.entries);
+    this.#previewTransform(entries, m);
+    this.#commitTransform(entries, transformFrame(frame, m));
     return true;
   }
 
@@ -1782,12 +2160,25 @@ export class Session implements ToolHost, RenderHost {
   *#erasable(target: Target): Generator<{ entry: Entry; dx: number; dy: number }> {
     const me = game.user;
     const th = settings.thresholds();
+    const onlyCur = target.mode === "map" && this.prefs.selectCurrentLayer;
+    const curLid = this.editingMaskLid ?? this.drawingLayer().id;
     for (const entry of this.store.values()) {
       const item = entry.item;
       if (item.mode !== target.mode || item.kind === "laser") continue;
       if (entry.state === "live" || entry.state === "pending") continue;
       if (!this.shows(item)) continue;
       if (!mayModify(me.id, me.role, item.author, th)) continue;
+      if (target.mode === "map") {
+        if (item.role === "mask") {
+          if (!this.can("layers") || this.editingMaskLid !== item.lid) continue;
+        } else if (this.editingMaskLid) continue;
+        const node = this.layers.resolveItemLayer(item);
+        if (!this.layers.effectiveVisible(node.id, this.localHidden, this.isGMViewer())) continue;
+        if (this.layers.effectiveLocked(node.id)) continue;
+        const minRole = this.layers.effectiveMinRole(node.id);
+        if (minRole !== undefined && !me.isGM && me.role < minRole) continue;
+        if (onlyCur && node.id !== curLid) continue;
+      }
       if (target.mode === "screen") {
         const a = this.#screen.anchorPoint(target.anchor ?? [0, 0]);
         const b = this.#screen.anchorPoint(item.anchor ?? [0, 0]);
@@ -1983,6 +2374,9 @@ export class Session implements ToolHost, RenderHost {
     replace: (items) => this.#replaceItems(items),
     usable: (item) =>
       !!this.scene && item.scene === this.scene.id && (item.expiresAt === null || this.now() < goneAt(item)),
+    restoreLayers: (nodes) => this.#upsertLayers(nodes),
+    removeLayers: (ids) => this.#deleteLayersRaw(ids, "delete"),
+    layersUsable: (scene) => !!this.scene && (!scene || scene === this.scene.id) && this.can("layers"),
   };
 
   /** Undo goes to the paint while the paint tool is active (or when it is all there is to undo). */
@@ -2019,7 +2413,8 @@ export class Session implements ToolHost, RenderHost {
   /* -------------------------------------------- */
 
   /** Items a clear scope affects for a given sender (local view). */
-  #clearTargets(scope: ClearScope, authorId: string): Entry[] {
+  #clearTargets(scope: ClearScope, authorId: string, lid?: string): Entry[] {
+    const targetLid = lid ?? this.drawingLayer().id;
     return [...this.store.values()].filter((e) => {
       const it = e.item;
       const temp = it.expiresAt !== null;
@@ -2038,14 +2433,20 @@ export class Session implements ToolHost, RenderHost {
           return !temp;
         case "media":
           return false;
+        case "layer":
+          return (
+            it.mode === "map" &&
+            it.kind !== "laser" &&
+            (it.role === "mask" ? it.lid === targetLid : this.layers.resolveItemLayer(it).id === targetLid)
+          );
       }
     });
   }
 
   /** Count of items a scope would remove right now (for the clear menu). */
-  clearCount(scope: ClearScope): number {
+  clearCount(scope: ClearScope, lid?: string): number {
     if (scope === "media") return this.media.chunkCount;
-    return this.#clearTargets(scope, game.user.id).length;
+    return this.#clearTargets(scope, game.user.id, lid).length;
   }
 
   /** May the current user use this scope? */
@@ -2061,16 +2462,17 @@ export class Session implements ToolHost, RenderHost {
   }
 
   /** Apply a clear locally and broadcast it (confirmation is the caller's job). */
-  clear(scope: ClearScope): number {
+  clear(scope: ClearScope, lid?: string): number {
     if (!this.scene || !this.mayClear(scope)) return 0;
-    const targets = this.#clearTargets(scope, game.user.id);
+    const targetLid = scope === "layer" ? (lid ?? this.drawingLayer().id) : undefined;
+    const targets = this.#clearTargets(scope, game.user.id, targetLid);
     for (const e of targets) {
       this.store.remove(e.item.id);
       this.#clearPending(e.item.id);
     }
-    this.net.send({ t: "c", scope });
-    if (this.isRelay && (scope === "minePermanent" || scope === "permanent"))
-      this.#relayClear(this.scene, scope, game.user);
+    this.net.send(targetLid ? { t: "c", scope, lid: targetLid } : { t: "c", scope });
+    if (this.isRelay && (scope === "minePermanent" || scope === "permanent" || scope === "layer"))
+      this.#relayClear(this.scene, scope, game.user, targetLid);
     if (scope === "media") {
       this.media.clearLocal();
       if (this.isRelay) this.media.relayClear(this.scene);
@@ -2083,24 +2485,524 @@ export class Session implements ToolHost, RenderHost {
     return targets.length;
   }
 
-  #relayClear(scene: FoundryScene, scope: "minePermanent" | "permanent", sender: FoundryUser): void {
+  #relayClear(
+    scene: FoundryScene,
+    scope: "minePermanent" | "permanent" | "layer",
+    sender: FoundryUser,
+    lid?: string,
+  ): void {
     const raw = rawItems(scene);
+    const tree = scope === "layer" ? this.#treeFor(scene) : null;
     const ids = Object.entries(raw)
-      .filter(([, v]) => v && (scope === "permanent" || (v as { author?: string }).author === sender.id))
+      .filter(([, v]) => {
+        if (!v || typeof v !== "object") return false;
+        const w = v as { author?: string; lid?: string; layer?: MapLayer; role?: string };
+        if (scope === "permanent") return true;
+        if (scope === "minePermanent") return w.author === sender.id;
+        if (scope === "layer" && lid && tree) {
+          if (w.role === "mask") return w.lid === lid;
+          return tree.resolveItemLayer({ lid: w.lid, layer: w.layer ?? "above" }).id === lid;
+        }
+        return false;
+      })
       .map(([id]) => id);
     if (ids.length) this.writer.delete(scene, ids);
   }
 
-  /** Change the map layer of own (or manageable) items. */
-  setLayer(items: ScribbleItem[], layer: MapLayer): void {
-    const after = items
-      .filter((i) => i.mode === "map" && i.layer !== layer)
-      .map((i) => ({ ...i, layer, revision: i.revision + 1 }));
+  /** Move own (or manageable) map items to a target layer node. */
+  moveToLayer(items: ScribbleItem[], lid: string): void {
+    const target = this.layers.get(lid);
+    if (!target || target.kind !== "layer") return;
+    if (this.#checkLayerWrite(this.layers, target, game.user, false, true) !== "ok") return;
+    const isBase = isBaseLayerId(target.id);
+    const after: ScribbleItem[] = [];
+    const before: ScribbleItem[] = [];
+    for (const i of items) {
+      if (i.mode !== "map" || i.role === "mask") continue;
+      const curLid = this.layers.resolveItemLayer(i).id;
+      if (curLid === target.id && i.layer === target.plane) continue;
+      const next: ScribbleItem = { ...i, layer: target.plane, revision: i.revision + 1 };
+      if (isBase) delete next.lid;
+      else next.lid = target.id;
+      before.push(i);
+      after.push(next);
+    }
     if (!after.length) return;
-    const before = items.filter((i) => after.some((a) => a.id === i.id));
     this.#replaceItems(after);
     this.history.record({ type: "update", before, after });
     this.changed();
+  }
+
+  /** Change the map layer (plane) of own (or manageable) items. */
+  setLayer(items: ScribbleItem[], layer: MapLayer): void {
+    this.moveToLayer(items, BASE_LAYER_ID[layer]);
+  }
+
+  /* -------------------------------------------- */
+  /*  Layer CRUD operations                       */
+  /* -------------------------------------------- */
+
+  #requireLayerAccess(): boolean {
+    if (!this.scene) return false;
+    if (!this.can("layers")) {
+      this.notify("warn", "Notify.NoLayerPermission");
+      return false;
+    }
+    if (!activeGM()) {
+      this.notify("warn", "Notify.NoGM");
+      return false;
+    }
+    return true;
+  }
+
+  #upsertLayers(nodes: LayerNode[]): boolean {
+    if (!this.scene || !nodes.length) return false;
+    const valid: LayerNode[] = [];
+    for (const raw of nodes) {
+      const node = sanitizeLayer(raw);
+      if (!node) continue;
+      if (this.isRelay) {
+        const refusal = this.writer.writeLayer(this.scene, node);
+        if (refusal) {
+          this.notify("warn", refusal === "budget" ? "Notify.Budget" : "Notify.TooManyLayers");
+          continue;
+        }
+      }
+      this.#rawLayers.set(node.id, node);
+      valid.push(node);
+    }
+    if (!valid.length) return false;
+    this.#rebuildLayerTree();
+    const wires = valid.map(toWireLayer);
+    for (let i = 0; i < wires.length; i += MAX_LAYER_BATCH) {
+      this.net.send({ t: "L", layers: wires.slice(i, i + MAX_LAYER_BATCH) });
+    }
+    this.changed();
+    return true;
+  }
+
+  #deleteLayersRaw(ids: string[], itemsMode: LayerDeleteItems): void {
+    if (!this.scene || !ids.length) return;
+    const clean = ids.filter((id) => !isBaseLayerId(id) && !isMediaLayerId(id));
+    if (!clean.length) return;
+    const delSet = new Set(clean);
+    for (const id of clean) this.#rawLayers.delete(id);
+    if (this.editingMaskLid && delSet.has(this.editingMaskLid)) this.editingMaskLid = null;
+    if (this.isRelay) this.writer.deleteLayers(this.scene, clean);
+    this.#rebuildLayerTree();
+    for (let i = 0; i < clean.length; i += MAX_LAYER_BATCH) {
+      this.net.send({ t: "Ld", ids: clean.slice(i, i + MAX_LAYER_BATCH), items: itemsMode });
+    }
+    this.changed();
+  }
+
+  #queueLayerRemoval(scene: FoundryScene, ids: string[], target: LayerNode | null) {
+    const removed = new Set(ids);
+    const deletes: string[] = [];
+    const moves: ScribbleItem[] = [];
+    for (const [id, raw] of this.writer.currentItems(scene)) {
+      const wire = raw as Partial<WireItem> | null;
+      if (!wire?.lid || !removed.has(wire.lid)) continue;
+      const item = target && wire.role !== "mask" ? readStored(scene, id, raw, this.now()) : null;
+      if (item && target) moves.push(this.#itemMovedToLayer(item, target));
+      else deletes.push(id);
+    }
+    return this.writer.removeLayers(scene, ids, deletes, moves);
+  }
+
+  #itemMovedToLayer(item: ScribbleItem, target: LayerNode): ScribbleItem {
+    const moved = { ...item, layer: target.plane, revision: item.revision + 1 };
+    if (isBaseLayerId(target.id)) delete moved.lid;
+    else moved.lid = target.id;
+    return moved;
+  }
+
+  /** Create a new layer or group above the active node (or inside a selected group). */
+  createLayer(opts?: {
+    kind?: "layer" | "group";
+    plane?: MapLayer;
+    parent?: string | null;
+    name?: string;
+    clip?: boolean;
+  }): LayerNode | null {
+    if (!this.#requireLayerAccess()) return null;
+    if (this.layers.persistedIds.size >= LIMITS.maxLayers) {
+      this.notify("warn", "Notify.TooManyLayers");
+      return null;
+    }
+    const kind = opts?.kind ?? "layer";
+    const active = this.layers.get(this.activeLayerId);
+    let parent = opts?.parent !== undefined ? opts.parent : (active?.parent ?? null);
+    let plane: MapLayer = opts?.plane ?? active?.plane ?? this.drawingLayer().plane;
+    if (parent) {
+      const pNode = this.layers.get(parent);
+      if (!pNode || pNode.kind !== "group" || this.layers.depthOf(parent) + 1 >= LIMITS.maxLayerDepth) {
+        parent = null;
+      } else {
+        plane = pNode.plane;
+      }
+    }
+    const sibs = this.layers.childrenOf(parent, plane);
+    let key: string;
+    const activeIdx =
+      active && active.parent === parent && active.plane === plane ? sibs.findIndex((s) => s.id === active.id) : -1;
+    if (activeIdx >= 0) {
+      const a = sibs[activeIdx]!.key;
+      const b = activeIdx + 1 < sibs.length ? sibs[activeIdx + 1]!.key : null;
+      key = a === b ? generateKeyBetween(sibs.at(-1)?.key ?? null, null) : generateKeyBetween(a, b);
+    } else {
+      key = generateKeyBetween(sibs.at(-1)?.key ?? null, null);
+    }
+    const count = [...this.layers.nodes.values()].filter((n) => n.kind === kind && !isBaseLayerId(n.id)).length + 1;
+    const defaultName = tf(kind === "group" ? "Layers.DefaultGroup" : "Layers.DefaultLayer", { n: count });
+    const node: LayerNode = {
+      id: randomId(16),
+      kind,
+      parent,
+      plane,
+      key,
+      name: (opts?.name ?? defaultName).slice(0, LIMITS.maxLayerName),
+      vis: true,
+      op: 1,
+      blend: kind === "group" ? "pass" : "normal",
+      ...(opts?.clip ? { clip: true } : {}),
+      rev: 0,
+    };
+    if (!this.#upsertLayers([node])) return null;
+    this.history.record({ type: "layers", before: [], after: [node], scene: this.scene!.id });
+    this.setActiveLayer(node.id);
+    return node;
+  }
+
+  /** Update properties of an existing layer or group (edits to virtual base layers persist them lazily). */
+  updateLayer(
+    id: string,
+    patch: Partial<Omit<LayerNode, "id" | "kind" | "rev">>,
+    recordHistory = true,
+  ): LayerNode | null {
+    if (!this.#requireLayerAccess()) return null;
+    const cur = isMediaLayerId(id) ? this.layers.media : this.layers.get(id);
+    if (!cur) return null;
+    const next = sanitizeLayer({ ...cur, ...patch, id: cur.id, kind: cur.kind, rev: cur.rev + 1 });
+    if (!next) return null;
+    const before: LayerNode[] = [cur];
+    const after: LayerNode[] = [next];
+    // Changing a root group's plane propagates to its descendants.
+    if (cur.kind === "group" && next.plane !== cur.plane) {
+      for (const d of this.layers.descendants(cur.id)) {
+        before.push(d);
+        after.push({ ...d, plane: next.plane, rev: d.rev + 1 });
+      }
+    }
+    if (!this.#upsertLayers(after)) return null;
+    if (recordHistory) this.history.record({ type: "layers", before, after, scene: this.scene!.id });
+    return next;
+  }
+
+  /** Update the wet-media layer node (visibility and opacity). */
+  setMediaLayer(patch: { vis?: boolean; op?: number }): boolean {
+    if (!this.#requireLayerAccess()) return false;
+    return !!this.updateLayer(MEDIA_LAYER_ID, patch);
+  }
+
+  /** Reorder or reparent a layer/group into a plane or group at a given sibling position. */
+  reorderLayer(
+    id: string,
+    target: {
+      parent: string | null;
+      plane: MapLayer;
+      belowId?: string | null;
+      aboveId?: string | null;
+      clip?: boolean;
+    },
+  ): boolean {
+    if (!this.#requireLayerAccess()) return false;
+    if (isMediaLayerId(id)) return false;
+    const node = this.layers.get(id);
+    if (!node) return false;
+    // Base layers stay at root of their own plane (only reorderable among root siblings of that plane).
+    const basePlane = basePlaneOf(id);
+    let parent = basePlane ? null : target.parent;
+    let plane: MapLayer = basePlane ?? target.plane;
+
+    // Prevent cycles (cannot move a group into itself or its descendants).
+    if (parent) {
+      const pNode = this.layers.get(parent);
+      if (!pNode || pNode.kind !== "group" || parent === id) return false;
+      if (node.kind === "group" && this.layers.descendants(id).some((d) => d.id === parent)) return false;
+      const maxSubDepth =
+        node.kind === "group"
+          ? Math.max(0, ...this.layers.descendants(id).map((d) => this.layers.depthOf(d.id) - this.layers.depthOf(id)))
+          : 0;
+      if (this.layers.depthOf(parent) + 1 + maxSubDepth >= LIMITS.maxLayerDepth) return false;
+      plane = pNode.plane;
+    }
+
+    const sibs = this.layers.childrenOf(parent, plane).filter((s) => s.id !== id);
+    const below = target.belowId ? sibs.find((s) => s.id === target.belowId) : null;
+    const above = target.aboveId ? sibs.find((s) => s.id === target.aboveId) : null;
+    const aKey = below ? below.key : null;
+    const bKey = above ? above.key : null;
+
+    const before: LayerNode[] = [];
+    const after: LayerNode[] = [];
+    let newKey: string;
+    if (aKey !== null && bKey !== null && aKey >= bKey) {
+      // Equal keys from concurrent edits: re-key siblings cleanly in a single L batch.
+      const idx = sibs.indexOf(above!);
+      const ordered = [...sibs.slice(0, idx), node, ...sibs.slice(idx)];
+      let prev: string | null = null;
+      newKey = "V";
+      for (const s of ordered) {
+        const k = generateKeyBetween(prev, null);
+        prev = k;
+        if (s.id === id) newKey = k;
+        else {
+          before.push(s);
+          after.push({ ...s, key: k, rev: s.rev + 1 });
+        }
+      }
+    } else {
+      newKey = generateKeyBetween(aKey, bKey);
+    }
+
+    const updated: LayerNode = {
+      ...node,
+      parent,
+      plane,
+      key: newKey,
+      rev: node.rev + 1,
+    };
+    if (target.clip !== undefined && !basePlane) {
+      if (target.clip) updated.clip = true;
+      else delete updated.clip;
+    }
+    before.push(node);
+    after.push(updated);
+
+    const movedItemsBefore: ScribbleItem[] = [];
+    const movedItemsAfter: ScribbleItem[] = [];
+    const planeChangedIds = new Set<string>();
+    if (plane !== node.plane) {
+      planeChangedIds.add(node.id);
+      if (node.kind === "group") {
+        for (const d of this.layers.descendants(node.id)) {
+          before.push(d);
+          after.push({ ...d, plane, rev: d.rev + 1 });
+          planeChangedIds.add(d.id);
+        }
+      }
+      // Keep item.layer synced with its node's plane for fog policy and fallback.
+      for (const e of this.store.values()) {
+        if (e.item.mode === "map" && e.item.lid && planeChangedIds.has(e.item.lid) && e.item.layer !== plane) {
+          movedItemsBefore.push(e.item);
+          movedItemsAfter.push({ ...e.item, layer: plane, revision: e.item.revision + 1 });
+        }
+      }
+    }
+
+    if (!this.#upsertLayers(after)) return false;
+    const cmds: Command[] = [{ type: "layers", before, after, scene: this.scene!.id }];
+    if (movedItemsAfter.length) {
+      this.#replaceItems(movedItemsAfter);
+      cmds.push({ type: "update", before: movedItemsBefore, after: movedItemsAfter });
+    }
+    this.history.record(cmds.length === 1 ? cmds[0]! : { type: "compound", cmds });
+    this.onRefresh?.();
+    return true;
+  }
+
+  /** Delete layer(s)/group(s) and either delete or move their items (single compound undo). */
+  deleteLayers(ids: string[], itemsMode: LayerDeleteItems = "delete"): boolean {
+    if (!this.#requireLayerAccess()) return false;
+    const delNodes = new Map<string, LayerNode>();
+    for (const id of ids) {
+      if (isBaseLayerId(id) || isMediaLayerId(id)) continue;
+      const n = this.layers.get(id);
+      if (!n) continue;
+      delNodes.set(n.id, n);
+      if (n.kind === "group") {
+        for (const d of this.layers.descendants(n.id)) {
+          if (!isBaseLayerId(d.id)) delNodes.set(d.id, d);
+        }
+      }
+    }
+    if (!delNodes.size) return false;
+    const delIds = [...delNodes.keys()];
+    const delSet = new Set(delIds);
+
+    const targetLid = itemsMode.startsWith("move:") ? itemsMode.slice(5) : null;
+    const targetNode = targetLid && !delSet.has(targetLid) ? this.layers.get(targetLid) : null;
+    if (targetLid && (!targetNode || targetNode.kind !== "layer" || this.layers.effectiveLocked(targetLid)))
+      return false;
+    const effectiveMode: LayerDeleteItems = targetNode ? `move:${targetNode.id}` : "delete";
+    if (this.isRelay && this.#queueLayerRemoval(this.scene!, delIds, targetNode ?? null)) {
+      this.notify("warn", "Notify.Budget");
+      return false;
+    }
+
+    const affectedItems: ScribbleItem[] = [];
+    const movedBefore: ScribbleItem[] = [];
+    const movedAfter: ScribbleItem[] = [];
+    const deletedMaskItems: ScribbleItem[] = [];
+    for (const e of this.store.values()) {
+      const it = e.item;
+      if (it.mode !== "map" || !it.lid || !delSet.has(it.lid)) continue;
+      if (effectiveMode === "delete") {
+        affectedItems.push(it);
+      } else if (it.role === "mask") {
+        deletedMaskItems.push(it);
+      } else if (targetNode) {
+        movedBefore.push(it);
+        movedAfter.push(this.#itemMovedToLayer(it, targetNode));
+      }
+    }
+
+    for (const it of [...affectedItems, ...deletedMaskItems]) {
+      this.store.remove(it.id);
+      this.#clearPending(it.id);
+    }
+    for (const it of movedAfter) {
+      const entry = this.store.get(it.id);
+      if (entry) this.store.put(it, entry.state);
+    }
+
+    this.#deleteLayersRaw(delIds, effectiveMode);
+
+    const cmds: Command[] = [];
+    if (affectedItems.length) cmds.push({ type: "delete", items: affectedItems });
+    if (deletedMaskItems.length) cmds.push({ type: "delete", items: deletedMaskItems });
+    if (movedAfter.length) cmds.push({ type: "update", before: movedBefore, after: movedAfter });
+    cmds.push({ type: "layers", before: [...delNodes.values()], after: [], scene: this.scene!.id });
+    this.history.record(cmds.length === 1 ? cmds[0]! : { type: "compound", cmds });
+    return true;
+  }
+
+  /** Add a mask to a layer or group (enters mask-edit mode automatically). */
+  addLayerMask(lid: string, fill: "reveal" | "hide" = "reveal"): boolean {
+    if (!this.#requireLayerAccess()) return false;
+    const node = this.layers.get(lid);
+    if (!node || node.mask) return false;
+    const updated = this.updateLayer(lid, { mask: { on: true, fill, link: true } }, true);
+    if (!updated) return false;
+    this.editingMaskLid = lid;
+    this.changed();
+    return true;
+  }
+
+  /** Remove a layer's mask and all its mask strokes as one compound command. */
+  removeLayerMask(lid: string): boolean {
+    if (!this.#requireLayerAccess()) return false;
+    const node = this.layers.get(lid);
+    if (!node?.mask) return false;
+    const maskItems = [...this.store.values()]
+      .filter((e) => e.item.role === "mask" && e.item.lid === lid)
+      .map((e) => e.item);
+    const next = { ...node, rev: node.rev + 1 };
+    delete next.mask;
+    if (!this.#upsertLayers([next])) return false;
+    if (this.editingMaskLid === lid) this.editingMaskLid = null;
+    if (maskItems.length) this.#removeItems(maskItems);
+    const cmds: Command[] = [{ type: "layers", before: [node], after: [next], scene: this.scene!.id }];
+    if (maskItems.length) cmds.push({ type: "delete", items: maskItems });
+    this.history.record(cmds.length === 1 ? cmds[0]! : { type: "compound", cmds });
+    return true;
+  }
+
+  /** Duplicate a layer and all of its items (including mask items) as one compound undo. */
+  duplicateLayer(lid: string): LayerNode | null {
+    if (!this.#requireLayerAccess()) return null;
+    const src = this.layers.get(lid);
+    if (!src || src.kind !== "layer") return null;
+    if (this.layers.persistedIds.size >= LIMITS.maxLayers) {
+      this.notify("warn", "Notify.TooManyLayers");
+      return null;
+    }
+    const sibs = this.layers.childrenOf(src.parent, src.plane);
+    const idx = sibs.findIndex((s) => s.id === src.id);
+    const aKey = src.key;
+    const bKey = idx >= 0 && idx + 1 < sibs.length ? sibs[idx + 1]!.key : null;
+    const key = aKey === bKey ? generateKeyBetween(sibs.at(-1)?.key ?? null, null) : generateKeyBetween(aKey, bKey);
+    const copy: LayerNode = {
+      ...src,
+      id: randomId(16),
+      key,
+      name: tf("Layers.CopyName", { name: src.name }).slice(0, LIMITS.maxLayerName),
+      rev: 0,
+    };
+    if (src.mask) copy.mask = { ...src.mask };
+    if (!this.#upsertLayers([copy])) return null;
+
+    const now = this.now();
+    const copies: ScribbleItem[] = [];
+    for (const e of this.store.ordered()) {
+      const it = e.item;
+      if (it.mode !== "map" || it.kind === "laser") continue;
+      const belongs = it.role === "mask" ? it.lid === src.id : this.layers.resolveItemLayer(it).id === src.id;
+      if (!belongs) continue;
+      copies.push({
+        ...it,
+        id: randomId(16),
+        author: game.user.id,
+        lid: copy.id,
+        layer: copy.plane,
+        createdAt: now,
+        revision: 0,
+      });
+    }
+    const committed: ScribbleItem[] = [];
+    for (const item of copies) {
+      if (item.expiresAt === null) {
+        if (this.#persist(item, false)) committed.push(item);
+      } else {
+        this.store.put(item, "temp");
+        this.net.send({ t: "e", item: toWire(item) });
+        committed.push(item);
+      }
+    }
+    const cmds: Command[] = [{ type: "layers", before: [], after: [copy], scene: this.scene!.id }];
+    if (committed.length) cmds.push({ type: "create", items: committed });
+    this.history.record(cmds.length === 1 ? cmds[0]! : { type: "compound", cmds });
+    this.setActiveLayer(copy.id);
+    return copy;
+  }
+
+  canMergeLayerDown(lid: string): MergeDownCheck {
+    const check = this.layers.canMergeDown(lid);
+    if (!check.ok || !check.target) return check;
+    const lowerId = check.target.id;
+    if (this.localHidden.has(lid) !== this.localHidden.has(lowerId)) return { ok: false, reason: "visibility" };
+    let topFirst = Infinity;
+    let lowerLast = -Infinity;
+    let storedAbove = false;
+    let transientBelow = false;
+    for (const { item, state } of this.store.values()) {
+      if (item.mode !== "map" || item.kind === "laser") continue;
+      const id = this.layers.resolveItemLayer(item).id;
+      if (id !== lid && id !== lowerId) continue;
+      if (item.role === "mask") return { ok: false, reason: "mask" };
+      if (item.style.atop) return { ok: false, reason: "alphaLock" };
+      if (effectiveBlend(item) !== "normal") return { ok: false, reason: "blend" };
+      if (state === "live") return { ok: false, reason: "order" };
+      if (id === lid) {
+        topFirst = Math.min(topFirst, item.createdAt);
+        storedAbove ||= state === "stored";
+      } else {
+        lowerLast = Math.max(lowerLast, item.createdAt);
+        transientBelow ||= state !== "stored";
+      }
+    }
+    // Moving ids preserves timestamps, not layer order. Ties can sort differently after a reload.
+    if (lowerLast >= topFirst || (storedAbove && transientBelow)) return { ok: false, reason: "order" };
+    return check;
+  }
+
+  /** Merge only where moving the existing vectors preserves their appearance. */
+  mergeLayerDown(lid: string): boolean {
+    if (!this.#requireLayerAccess()) return false;
+    const check = this.canMergeLayerDown(lid);
+    if (!check.ok || !check.target) return false;
+    return this.deleteLayers([lid], `move:${check.target.id}`);
   }
 
   /* -------------------------------------------- */
@@ -2130,13 +3032,27 @@ export class Session implements ToolHost, RenderHost {
         if (!may(item.mode === "map" ? "map" : "screen")) return;
         const existing = here ? this.store.get(item.id) : undefined;
         if (existing && existing.item.author !== sender.id) return;
-        if (msg.t === "s" && existing && existing.state !== "live") return;
+        // Start/end only create or finish a live mark. Edits to saved marks go through u/U.
+        if (existing && existing.state !== "live") return;
+        if (relay && this.writer.currentItem(scene, item.id)) return;
         const permanent = item.expiresAt === null;
         if (permanent && (item.mode !== "map" || !may("permanent") || item.kind === "laser")) {
           if (msg.t === "e" && relay && msg.persist)
             this.net.send({ t: "n", to: sender.id, id: item.id, reason: "permission" }, scene.id);
           if (here && existing) this.store.remove(item.id);
           return;
+        }
+        if (item.mode === "map" || existing?.item.mode === "map") {
+          const tree = this.#treeFor(scene);
+          if (
+            !this.#mayWriteItemLayer(tree, item, sender) ||
+            (existing && !this.#mayWriteItemLayer(tree, existing.item, sender))
+          ) {
+            if (msg.t === "e" && relay && msg.persist)
+              this.net.send({ t: "n", to: sender.id, id: item.id, reason: "permission" }, scene.id);
+            if (here && existing) this.store.remove(item.id);
+            return;
+          }
         }
         if (msg.t === "s") {
           this.store.put(item, "live");
@@ -2156,7 +3072,7 @@ export class Session implements ToolHost, RenderHost {
             return;
           }
         }
-        if (here && existing?.state !== "stored") {
+        if (here) {
           this.store.put(item, "pending");
           this.#armPending(item.id, false);
         }
@@ -2166,6 +3082,7 @@ export class Session implements ToolHost, RenderHost {
         if (!here) return;
         const entry = this.store.get(msg.id);
         if (!entry || entry.state !== "live" || entry.item.author !== sender.id) return;
+        if (!this.#mayWriteItemLayer(this.layers, entry.item, sender)) return;
         const have = entry.item.points.length / 3;
         if (msg.from > have || msg.from >= LIMITS.maxPointsPerItem) return;
         const room = LIMITS.maxPointsPerItem - msg.from;
@@ -2208,8 +3125,18 @@ export class Session implements ToolHost, RenderHost {
           const entry = here ? this.store.get(id) : undefined;
           // A permanent item may still be queued for writing (deleted right after drawing, e.g. by undo).
           const queued = relay ? this.writer.queued(scene, id) : undefined;
-          const author = entry?.item.author ?? (raw[id] as { author?: string } | undefined)?.author ?? queued?.author;
+          const rawEntry = raw[id] as Partial<WireItem> | undefined;
+          const author = entry?.item.author ?? rawEntry?.author ?? queued?.author;
           if (!author || !mayModify(sender.id, sender.role, author, th)) continue;
+          const mode = entry?.item.mode ?? rawEntry?.mode ?? queued?.mode;
+          if (mode === "map") {
+            const role = entry?.item.role ?? rawEntry?.role ?? queued?.role;
+            const lid = entry?.item.lid ?? rawEntry?.lid ?? queued?.lid;
+            const layer = (entry?.item.layer ?? rawEntry?.layer ?? queued?.layer ?? "above") as MapLayer;
+            const tree = this.#treeFor(scene);
+            const node = tree.resolveItemLayer({ lid, layer });
+            if (this.#checkLayerWrite(tree, node, sender, role === "mask", !!lid) !== "ok") continue;
+          }
           if (relay && (raw[id] || queued)) storedIds.push(id);
           if (entry) {
             this.store.remove(id);
@@ -2230,15 +3157,78 @@ export class Session implements ToolHost, RenderHost {
         const own = scope === "mine" || scope === "minePermanent";
         if (!own && !may("manage")) return;
         if (here) {
-          for (const e of this.#clearTargets(scope, sender.id)) {
+          for (const e of this.#clearTargets(scope, sender.id, msg.lid)) {
             this.store.remove(e.item.id);
             this.#clearPending(e.item.id);
           }
         }
-        if (relay && (scope === "minePermanent" || scope === "permanent")) this.#relayClear(scene, scope, sender);
+        if (relay && (scope === "minePermanent" || scope === "permanent" || scope === "layer"))
+          this.#relayClear(scene, scope, sender, msg.lid);
         if (scope === "media") {
           this.media.clearLocal(scene);
           if (relay) this.media.relayClear(scene);
+        }
+        return;
+      }
+      case "L": {
+        if (!may("layers")) return;
+        let changed = false;
+        for (const raw of msg.layers) {
+          const node = sanitizeLayer(raw);
+          if (!node) continue;
+          if (relay) {
+            const refusal = this.writer.writeLayer(scene, node);
+            if (refusal) {
+              this.net.send({ t: "n", to: sender.id, id: node.id, reason: refusal }, scene.id);
+              continue;
+            }
+          }
+          if (here) {
+            this.#rawLayers.set(node.id, node);
+            changed = true;
+          }
+        }
+        if (here && changed) {
+          this.#rebuildLayerTree();
+          this.onRefresh?.();
+          this.changed();
+        }
+        return;
+      }
+      case "Ld": {
+        if (!may("layers")) return;
+        const validIds = msg.ids.filter((id) => !isBaseLayerId(id) && !isMediaLayerId(id));
+        if (!validIds.length) return;
+        const delSet = new Set(validIds);
+        const tree = this.#treeFor(scene);
+        const targetLid = msg.items.startsWith("move:") ? msg.items.slice(5) : null;
+        const targetNode = targetLid && !delSet.has(targetLid) ? tree.get(targetLid) : null;
+        if (targetLid && (!targetNode || targetNode.kind !== "layer" || tree.effectiveLocked(targetLid))) return;
+        const moveTarget = targetNode ?? null;
+
+        if (relay) {
+          const refusal = this.#queueLayerRemoval(scene, validIds, moveTarget);
+          if (refusal) {
+            this.net.send({ t: "n", to: sender.id, id: validIds[0]!, reason: refusal }, scene.id);
+            return;
+          }
+        }
+        if (here) {
+          for (const id of validIds) this.#rawLayers.delete(id);
+          if (this.editingMaskLid && delSet.has(this.editingMaskLid)) this.editingMaskLid = null;
+          for (const e of [...this.store.values()]) {
+            const it = e.item;
+            if (it.mode !== "map" || !it.lid || !delSet.has(it.lid)) continue;
+            if (!moveTarget || it.role === "mask") {
+              this.store.remove(it.id);
+              this.#clearPending(it.id);
+            } else {
+              this.store.put(this.#itemMovedToLayer(it, moveTarget), e.state);
+            }
+          }
+          this.#rebuildLayerTree();
+          this.onRefresh?.();
+          this.changed();
         }
         return;
       }
@@ -2254,10 +3244,12 @@ export class Session implements ToolHost, RenderHost {
       }
       case "r": {
         if (!here || msg.to !== game.user.id) return;
+        const tree = this.#treeFor(scene);
         for (const wire of msg.items) {
           const item = sanitizeItem(wire, this.#ctx(scene, sender.id, false));
           if (!item || this.store.has(item.id)) continue;
           if (!may(item.mode === "map" ? "map" : "screen")) continue;
+          if (!this.#mayWriteItemLayer(tree, item, sender)) continue;
           this.store.put(item, "temp");
         }
         return;
@@ -2295,8 +3287,8 @@ export class Session implements ToolHost, RenderHost {
     if (typeof id !== "string") return;
     const th = settings.thresholds();
     const entry = here ? this.store.get(id) : undefined;
-    const storedRaw = relay ? rawItems(scene)[id] : undefined;
-    const current = entry?.item ?? (storedRaw ? readStored(scene, id, storedRaw, this.now()) : null);
+    const storedRaw = relay ? this.writer.currentItem(scene, id) : undefined;
+    const current = (storedRaw ? readStored(scene, id, storedRaw, this.now()) : null) ?? entry?.item;
     if (!current || !mayModify(sender.id, sender.role, current.author, th)) return;
     if (current.expiresAt !== null && this.now() >= goneAt(current)) return;
     // An update keeps the current author's identity and lifetime even if it was queued.
@@ -2306,6 +3298,10 @@ export class Session implements ToolHost, RenderHost {
       { ...this.#ctx(scene, current.author, current.expiresAt === null), allowExpired: true },
     );
     if (!item || item.mode !== current.mode || item.kind !== current.kind) return;
+    if (item.mode === "map" && item.kind !== "laser") {
+      const tree = this.#treeFor(scene);
+      if (!this.#mayWriteItemLayer(tree, current, sender) || !this.#mayWriteItemLayer(tree, item, sender)) return;
+    }
     if (item.expiresAt === null) {
       if (relay && storedRaw) {
         const refusal = this.writer.write(scene, item);
