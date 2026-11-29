@@ -75,7 +75,7 @@ describe("transformItem", () => {
     assert.equal(mirrored.revision, flat.revision + 1);
   });
 
-  it("keeps eraser masks aligned with text that stays upright", () => {
+  it("rotates and scales eraser masks with editable text", () => {
     const text = makeItem({
       kind: "text",
       tool: "text",
@@ -87,10 +87,11 @@ describe("transformItem", () => {
     assert.deepEqual(shifted.erase![0]!.points.slice(0, 2), [43, 14]);
     const resized = transformItem(text, multiply(rotate(Math.PI / 2), scale(2, 2)));
     const mask = resized.erase![0]!;
-    close(mask.points[0]! - resized.points[0]!, 6, 0.1);
-    close(mask.points[1]! - resized.points[1]!, 8, 0.1);
+    close(mask.points[0]! - resized.points[0]!, -8, 0.1);
+    close(mask.points[1]! - resized.points[1]!, 6, 0.1);
     assert.equal(mask.size, 16);
-    assert.equal(mask.ang, 35);
+    assert.equal(mask.ang, 125);
+    assert.equal(resized.textRotation, 90);
   });
 });
 

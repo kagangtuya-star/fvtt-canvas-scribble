@@ -82,10 +82,17 @@ flags, optional text, `createdAt` / `expiresAt` (server time; `expiresAt: null` 
   units; absent means natural width, preserving compatibility with existing schema-1 items. `core/text-layout.ts`
   shares font metrics, line layout and padded bounds between the painter, editor and hit tests. Font loading
   invalidates these derived caches. Width changes do not change the font size; uniform scaling changes both.
+  Optional `textRotation` is clockwise degrees around the text's first point (absent = zero). Shared text-local
+  geometry drives rotated painting, editor placement, padded raster bounds, hit tests and selection quads.
 - The native textarea edits a local draft. Existing items keep their ids, authors and lifetimes; commits use one
   history `update` and the existing `u` message/GM writer. Unchanged drafts do nothing, Escape cancels, and clearing
   an existing text is an undoable delete. Stale/deleted/expired or unauthorized drafts are refused locally and kept
   for copying. The renderer excludes the edited id from both sprites and tiles until editing ends.
+  Text and Select both single-click to select/drag and double-click to edit. The selection frame also operates on
+  local text drafts: borders move, corners scale proportionally, side handles reflow and the top handle rotates
+  (Shift: 15°). Draft transforms never touch the store or network; text and geometry commit together. Text-containing
+  selections support translation, rotation and uniform scaling, without skew, perspective or reflection. Native
+  textarea caret/selection/IME remain active inside the frame; IME composition blocks frame transforms and commits.
 
 ## Network
 

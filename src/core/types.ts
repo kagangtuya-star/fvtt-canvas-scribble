@@ -221,6 +221,8 @@ export interface ScribbleItem {
   text?: string;
   /** Text wrapping width in space units; absent = natural width and explicit newlines only. */
   textWidth?: number;
+  /** Clockwise text rotation in degrees around points[0..1]; absent = zero. */
+  textRotation?: number;
   /** Server time (ms) at which the item was completed. */
   createdAt: number;
   /** Server time (ms) at which fading begins; `null` = permanent. */

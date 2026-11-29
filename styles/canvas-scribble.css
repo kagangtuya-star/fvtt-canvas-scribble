@@ -547,10 +547,12 @@ body.canvas-scribble-cursor #board {
 .cs-text-editor {
   position: fixed;
   z-index: 95;
-  outline: 1px dashed color-mix(in srgb, var(--cs-color) 70%, transparent);
-  outline-offset: 3px;
+  width: 0;
+  height: 0;
 }
 .cs-text-viewport {
+  position: absolute;
+  transform-origin: top left;
   overflow: auto;
 }
 .cs-text-surface {
@@ -592,21 +594,8 @@ body.canvas-scribble-cursor #board {
   box-shadow: none;
   outline: none;
 }
-.cs-text-resize {
-  position: absolute;
-  right: -7px;
-  top: calc(50% - 10px);
-  width: 7px;
-  height: 20px;
-  background: var(--cs-color);
-  border-radius: 2px;
-  cursor: ew-resize;
-  touch-action: none;
-}
 .cs-text-actions {
-  position: absolute;
-  left: 0;
-  bottom: calc(100% + 8px);
+  position: fixed;
   display: flex;
   gap: 3px;
   padding: 2px;
@@ -872,6 +861,9 @@ body.canvas-scribble-cursor #board {
   z-index: 88;
   pointer-events: none;
 }
+#canvas-scribble-guides.cs-editing-text {
+  z-index: 96;
+}
 #canvas-scribble-guides[hidden] {
   display: none;
 }
@@ -907,6 +899,14 @@ body.canvas-scribble-cursor #board {
 }
 .cs-grab {
   pointer-events: all;
+  touch-action: none;
+}
+.cs-sel-move {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 8px;
+  pointer-events: stroke;
+  cursor: move;
   touch-action: none;
 }
 

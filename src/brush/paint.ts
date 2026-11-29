@@ -1158,8 +1158,14 @@ function paintArea(ctx: Ctx2D, item: ScribbleItem, view: View): void {
 
 function paintText(ctx: Ctx2D, item: ScribbleItem): void {
   const size = item.size;
-  const x = item.points[0]!;
-  const y = item.points[1]!;
+  const rotated = !!item.textRotation;
+  const x = rotated ? 0 : item.points[0]!;
+  const y = rotated ? 0 : item.points[1]!;
+  if (rotated) {
+    ctx.save();
+    ctx.translate(item.points[0]!, item.points[1]!);
+    ctx.rotate((item.textRotation! * Math.PI) / 180);
+  }
   ctx.font = textFont(size);
   ctx.textBaseline = "alphabetic";
   ctx.lineJoin = "round";
@@ -1171,6 +1177,7 @@ function paintText(ctx: Ctx2D, item: ScribbleItem): void {
     ctx.fillStyle = item.color;
     ctx.fillText(line.text, x, ly);
   });
+  if (rotated) ctx.restore();
 }
 
 /* -------------------------------------------- */

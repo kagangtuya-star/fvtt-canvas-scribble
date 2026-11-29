@@ -356,6 +356,7 @@
       "Hint": "Enter: new line · Ctrl/Cmd+Enter: done · Esc: cancel",
       "Edit": "Edit text (double-click)",
       "Resize": "Drag to set text width and wrap lines",
+      "Scale": "Drag to scale text proportionally (Alt: from centre)",
       "AutoWidth": "Restore automatic text width",
       "Done": "Done (Ctrl/Cmd+Enter)",
       "Cancel": "Cancel (Esc)",

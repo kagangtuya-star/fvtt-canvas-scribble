@@ -4,7 +4,7 @@ import { LIMITS } from "../constants.ts";
 import { boundsOf } from "./geometry.ts";
 import type { Bounds } from "./geometry.ts";
 import { goneAt } from "./lifetime.ts";
-import { layoutText } from "./text-layout.ts";
+import { textQuad } from "./text-layout.ts";
 import type { BrushId, ScribbleItem } from "./types.ts";
 
 /**
@@ -60,9 +60,7 @@ export function itemBounds(item: ScribbleItem): Bounds {
   if (item.style.head && item.style.head !== "none") pad += item.size * 5;
   if (item.style.brush?.rgh) pad += item.size * (item.style.brush.rgh + 1);
   if (item.kind === "text") {
-    const [x, y] = [item.points[0] ?? 0, item.points[1] ?? 0];
-    const b = layoutText(item).bounds;
-    return [x + b[0], y + b[1], x + b[2], y + b[3]];
+    return boundsOf(textQuad(item, true).flatMap((p) => [p.x, p.y, 0.5]));
   }
   return boundsOf(item.points, pad);
 }

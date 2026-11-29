@@ -1,5 +1,6 @@
 import { LIMITS } from "../constants.ts";
 import type { Bounds } from "./geometry.ts";
+import type { Pt } from "./matrix.ts";
 
 export const TEXT_FONT = `"Signika", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif`;
 export const TEXT_LINE_HEIGHT = 1.25;
@@ -10,6 +11,42 @@ export interface TextSource {
   size: number;
   /** Absent means natural width, with only explicit newlines. */
   textWidth?: number;
+}
+
+export interface TextGeometry extends TextSource {
+  points: readonly number[];
+  textRotation?: number;
+}
+
+export const textRadians = (source: TextGeometry): number => ((source.textRotation ?? 0) * Math.PI) / 180;
+
+/** Text-local coordinates → item space (the origin remains the first point). */
+export function textToWorld(source: TextGeometry, x: number, y: number): Pt {
+  const a = textRadians(source);
+  return {
+    x: source.points[0]! + x * Math.cos(a) - y * Math.sin(a),
+    y: source.points[1]! + x * Math.sin(a) + y * Math.cos(a),
+  };
+}
+
+export function textToLocal(source: TextGeometry, x: number, y: number): Pt {
+  const a = textRadians(source);
+  const dx = x - source.points[0]!;
+  const dy = y - source.points[1]!;
+  return { x: dx * Math.cos(a) + dy * Math.sin(a), y: -dx * Math.sin(a) + dy * Math.cos(a) };
+}
+
+/** Logical selection quad, or padded raster quad including glyph overhang and halo. */
+export function textQuad(source: TextGeometry, padded = false): Pt[] {
+  const l = layoutText(source);
+  const bounds: Bounds = padded ? l.bounds : [0, 0, l.width, l.height];
+  const [x0, y0, x1, y1] = bounds;
+  return [
+    textToWorld(source, x0, y0),
+    textToWorld(source, x1, y0),
+    textToWorld(source, x1, y1),
+    textToWorld(source, x0, y1),
+  ];
 }
 
 export interface TextMeasure {
@@ -91,7 +128,7 @@ export function layoutText(source: TextSource, measure: MeasureText = measureTex
   const ascent = font.fontBoundingBoxAscent ?? size * 0.9;
   const descent = font.fontBoundingBoxDescent ?? size * 0.25;
   const baseline = (lineHeight - ascent - descent) / 2 + ascent;
-  let naturalWidth = size * 0.5;
+  let naturalWidth = size * (text ? 0.5 : 4);
   const height = rows.length * lineHeight;
   const bounds: Bounds = [0, 0, width ?? naturalWidth, height];
   const lines = rows.map((row, i) => {

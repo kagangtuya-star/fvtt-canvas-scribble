@@ -356,6 +356,7 @@
       "Hint": "回车换行 · Ctrl/Cmd+Enter 完成 · Esc 取消",
       "Edit": "编辑文字（双击）",
       "Resize": "拖动调整文本宽度并自动换行",
+      "Scale": "拖动等比缩放文字（Alt：从中心缩放）",
       "AutoWidth": "恢复文本自动宽度",
       "Done": "完成（Ctrl/Cmd+Enter）",
       "Cancel": "取消（Esc）",

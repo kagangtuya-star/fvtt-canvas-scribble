@@ -1,7 +1,7 @@
 import { boundsIntersect, boundsOf, pointInPolygon } from "../core/geometry.ts";
 import type { Bounds } from "../core/geometry.ts";
 import type { Entry } from "../core/store.ts";
-import { layoutText } from "../core/text-layout.ts";
+import { textQuad } from "../core/text-layout.ts";
 import { outlineOf } from "./hit.ts";
 
 /**
@@ -75,11 +75,8 @@ function containsSegment(ax: number, ay: number, bx: number, by: number, region:
 function shapeOf(entry: Entry): { flat: readonly number[]; closed: boolean; filled: boolean } {
   const item = entry.item;
   if (item.kind === "text") {
-    const x = item.points[0]!;
-    const y = item.points[1]!;
-    const l = layoutText(item);
     return {
-      flat: [x, y, 0.5, x + l.width, y, 0.5, x + l.width, y + l.height, 0.5, x, y + l.height, 0.5],
+      flat: textQuad(item).flatMap((p) => [p.x, p.y, 0.5]),
       closed: true,
       filled: true,
     };

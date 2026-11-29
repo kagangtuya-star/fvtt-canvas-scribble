@@ -30,6 +30,13 @@ The eyedropper hover preview also passed a standalone Chromium fixture in WebGL 
 resolution 2 using the real Session, pointer input and cursor: swatch/hex updates, fast pointer movement, stationary
 scene changes, viewport-edge placement, UI pass-through, tool/touch/blur cancellation, click-to-apply and teardown.
 
+Text interactions passed headless Chromium checks in `dev/harness.html`: shared draft/selection handles, single-click
+selection and dragging, double-click editing in Text and Select, rotation, proportional scaling, rotated width reflow,
+native text selection/undo, gesture cancellation, atomic commits/undo/redo, outside-click placement, right-button pan,
+map zoom, screen viewport resize and saved rotation after reload. IME protection was checked with simulated composition
+events; real OS input methods and real Foundry v13/v14 integration remain unverified. Node fixtures also cover rotated
+bounds/hit tests/lasso, aligned eraser masks, draft isolation, authenticated updates, stale edits and extent rejection.
+
 The API names and shapes the module relies on were checked against the community type definitions
 `@league-of-foundry-developers/foundry-vtt-types` 13.346.0-beta and 14.370.0-beta (local copies, not a running core).
 

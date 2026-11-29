@@ -18,7 +18,7 @@ import {
 import { boundsOf, simplifyToLimit } from "./core/geometry.ts";
 import type { Bounds } from "./core/geometry.ts";
 import { History } from "./core/history.ts";
-import { affineOf, conjugate, IDENTITY } from "./core/matrix.ts";
+import { affineOf, applyPt, conjugate, IDENTITY } from "./core/matrix.ts";
 import type { Mat3, Pt } from "./core/matrix.ts";
 import type { Command, HistoryExecutor } from "./core/history.ts";
 import { goneAt } from "./core/lifetime.ts";
@@ -40,9 +40,9 @@ import type { Action } from "./core/permissions.ts";
 import { inExtent, sanitizeItem, toWire, zKindOf } from "./core/sanitize.ts";
 import { MapSpace, ScreenSpace } from "./core/space.ts";
 import type { SpaceAdapter, Viewport } from "./core/space.ts";
-import { ItemStore } from "./core/store.ts";
+import { itemBounds, ItemStore } from "./core/store.ts";
 import type { Entry, EntryState } from "./core/store.ts";
-import { cleanText, layoutText } from "./core/text-layout.ts";
+import { cleanText, layoutText, textQuad, textToLocal } from "./core/text-layout.ts";
 import { SCHEMA_VERSION } from "./core/types.ts";
 import type { BrushId, EraseMask, Kind, MapLayer, Mode, ScribbleItem, WireItem } from "./core/types.ts";
 import { luminance, randomId } from "./core/util.ts";
@@ -77,8 +77,10 @@ import {
   changesItems,
   flipAbout,
   frameTransform,
+  resizeTextWidth,
   rotateAbout,
   scaleAbout,
+  supportsTextTransform,
   transformFrame,
   transformItem,
 } from "./tools/transform.ts";
@@ -134,6 +136,8 @@ interface Transforming {
   lastApply: number;
   /** Text width handles work in the single text item's space. */
   target?: Target;
+  /** Draft previews never enter the canonical store or history. */
+  draft?: boolean;
 }
 
 interface RegionSelect {
@@ -182,6 +186,7 @@ export class Session implements ToolHost, RenderHost {
   /** Selected item ids (Select & Transform tool); all of one mode. */
   readonly selection = new Set<string>();
   editingTextId: string | null = null;
+  textDraft: { req: TextRequest; item: ScribbleItem; composing: boolean } | null = null;
   onTextEditingChange: ((id: string | null) => void) | null = null;
   #xform: Transforming | null = null;
   #region: RegionSelect | null = null;
@@ -330,6 +335,7 @@ export class Session implements ToolHost, RenderHost {
     this.cancelGesture();
     this.media.detach();
     this.setEditingText(null);
+    this.textDraft = null;
     this.selection.clear();
     this.#frame = null;
     this.guides = emptyGuides();
@@ -1179,6 +1185,10 @@ export class Session implements ToolHost, RenderHost {
     if (tool === "select") {
       return this.#selectDown(s, mods);
     }
+    if (tool === "text") {
+      const hit = this.#selectHit(s);
+      if (hit?.item.kind === "text") return this.#selectDown(s, mods);
+    }
     if (this.selection.size) {
       this.selection.clear();
       this.changed();
@@ -1269,8 +1279,6 @@ export class Session implements ToolHost, RenderHost {
         this.#gesture = new LaserGesture(this, target, p.sizes.laser, s);
         break;
       case "text": {
-        const hit = this.#selectHit(s);
-        if (hit?.item.kind === "text") return this.editText(hit.item.id);
         const size = target.space.widthFor(p.sizes.text);
         const point = target.space.fromClient(s.cx, s.cy, target.anchor);
         this.onTextRequest?.({ target, cx: s.cx, cy: s.cy, size, color: this.color(), point, scene: this.scene!.id });
@@ -1389,8 +1397,12 @@ export class Session implements ToolHost, RenderHost {
     if (this.#xform) {
       const x = this.#xform;
       this.#xform = null;
-      if (x.moved) for (const o of x.originals) if (this.store.has(o.item.id)) this.store.put(o.item, o.state);
-      this.onTransientChange?.(null);
+      if (x.draft) {
+        if (this.textDraft) this.textDraft.item = x.originals[0]!.item;
+      } else {
+        if (x.moved) for (const o of x.originals) if (this.store.has(o.item.id)) this.store.put(o.item, o.state);
+        this.onTransientChange?.(null);
+      }
       this.changed();
       did = true;
     }
@@ -1520,18 +1532,11 @@ export class Session implements ToolHost, RenderHost {
   }
 
   #textFrame(item: ScribbleItem): FrameState {
-    const l = layoutText(item);
     const m = this.#toRef(item);
-    const x = item.points[0]! + m[2];
-    const y = item.points[1]! + m[5];
+    const quad = textQuad(item).map((p) => applyPt(m, p));
     return {
-      quad: [
-        { x, y },
-        { x: x + l.width, y },
-        { x: x + l.width, y: y + l.height },
-        { x, y: y + l.height },
-      ],
-      pivot: { x: x + l.width / 2, y: y + l.height / 2 },
+      quad,
+      pivot: { x: (quad[0]!.x + quad[2]!.x) / 2, y: (quad[0]!.y + quad[2]!.y) / 2 },
     };
   }
 
@@ -1543,19 +1548,26 @@ export class Session implements ToolHost, RenderHost {
   selectionFrame(): (FrameState & { mode: Mode; entries: Entry[] }) | null {
     const x = this.#xform;
     if (x) return { mode: x.mode, entries: x.originals, ...x.now };
+    if (this.textDraft) {
+      const item = this.textDraft.item;
+      return {
+        mode: item.mode,
+        entries: [{ item, state: "temp", bounds: itemBounds(item), seq: -1 }],
+        ...this.#textFrame(item),
+      };
+    }
     const entries = this.selectedEntries();
     if (!entries.length) return null;
     const mode = entries[0]!.item.mode;
+    if (entries.length === 1 && entries[0]!.item.kind === "text") {
+      return { mode, entries, ...this.#textFrame(entries[0]!.item) };
+    }
     const key = this.#selectionKey(entries);
     if (this.#frame?.key !== key) {
       let b: Bounds = [Infinity, Infinity, -Infinity, -Infinity];
       for (const e of entries) {
         let box = e.bounds;
-        if (e.item.kind === "text") {
-          const l = layoutText(e.item);
-          const [tx, ty] = [e.item.points[0]!, e.item.points[1]!];
-          box = [tx, ty, tx + l.width, ty + l.height];
-        }
+        if (e.item.kind === "text") box = boundsOf(textQuad(e.item).flatMap((p) => [p.x, p.y, 0.5]));
         const m = this.#toRef(e.item);
         for (const [cx, cy] of [
           [box[0], box[1]],
@@ -1601,30 +1613,34 @@ export class Session implements ToolHost, RenderHost {
     mods: Modifiers = { shift: false, alt: false },
   ): boolean {
     void mods;
-    const entries = this.selectedEntries();
+    if (this.#xform || this.textDraft?.composing) return false;
+    const frame = this.selectionFrame();
+    const entries = frame?.entries ?? [];
     if (!entries.length) return false;
     if (handle !== "pivot" && !entries.every((e) => this.#modifiable(e, e.item.role === "mask"))) return false;
-    if (handle === "rotate" && entries.every((e) => e.item.kind === "text")) return false;
-    const frame = this.selectionFrame();
     if (!frame) return false;
+    const hasText = entries.some((e) => e.item.kind === "text");
+    if (hasText && ["n", "e", "s", "w"].includes(handle)) return false;
     // Automatically include linked mask items when all non-mask items of a layer are selected.
-    const expanded = this.#withLinkedMasks(entries);
+    const expanded = this.textDraft ? entries : this.#withLinkedMasks(entries);
     if (handle === "width-left" || handle === "width-right") {
       const entry = entries.length === 1 ? entries[0]! : null;
       if (entry?.item.kind !== "text") return false;
       const space = this.space(entry.item.mode);
       if (!space) return false;
       const target: Target = { mode: entry.item.mode, space, anchor: entry.item.anchor };
+      const p = space.fromClient(cx, cy, entry.item.anchor);
       this.#xform = {
         handle,
         mode: frame.mode,
         originals: entries,
         start: frame,
         now: frame,
-        origin: space.fromClient(cx, cy, entry.item.anchor),
+        origin: textToLocal(entry.item, p.x, p.y),
         moved: false,
         lastApply: 0,
         target,
+        draft: !!this.textDraft,
       };
       return true;
     }
@@ -1640,6 +1656,7 @@ export class Session implements ToolHost, RenderHost {
       origin,
       moved: false,
       lastApply: 0,
+      draft: !!this.textDraft,
     };
     return true;
   }
@@ -1836,8 +1853,8 @@ export class Session implements ToolHost, RenderHost {
       const target = x.target!;
       const original = x.originals[0]!.item;
       const p = target.space.fromClient(s.cx, s.cy, target.anchor);
-      const dx = p.x - x.origin.x;
-      if (!x.moved && Math.abs(dx) < 1.5 / target.space.cssPerUnit()) return;
+      const dx = textToLocal(original, p.x, p.y).x - x.origin.x;
+      if (!x.moved && Math.abs(dx) < 3 / target.space.cssPerUnit()) return;
       const oldWidth = layoutText(original).width;
       const max = original.mode === "screen" ? 4000 : 100_000;
       const width = Math.max(1, Math.min(max, oldWidth + (x.handle === "width-left" ? -dx : dx)));
@@ -1845,17 +1862,13 @@ export class Session implements ToolHost, RenderHost {
       if (unchanged && !x.moved) return;
       if (!x.moved) {
         x.moved = true;
-        this.onTransientChange?.(new Set([original.id]));
+        if (!x.draft) this.onTransientChange?.(new Set([original.id]));
       }
-      const next = unchanged
-        ? original
-        : {
-            ...(x.handle === "width-left" ? translateItem(original, oldWidth - width, 0) : original),
-            textWidth: width,
-            revision: original.revision + 1,
-          };
+      const next = unchanged ? original : resizeTextWidth(original, width, x.handle === "width-left");
       x.now = unchanged ? x.start : this.#textFrame(next);
-      if (this.store.has(original.id)) this.store.put(next, x.originals[0]!.state);
+      if (x.draft) {
+        if (this.textDraft) this.textDraft.item = next;
+      } else if (this.store.has(original.id)) this.store.put(next, x.originals[0]!.state);
       this.changed();
       return;
     }
@@ -1868,29 +1881,42 @@ export class Session implements ToolHost, RenderHost {
       return;
     }
     const space = this.space(x.mode)!;
-    if (!x.moved && Math.hypot(p.x - x.origin.x, p.y - x.origin.y) < 1.5 / space.cssPerUnit()) return;
-    const result = frameTransform({ ...x.start, handle: x.handle, origin: x.origin }, p, mods);
+    const hasText = x.originals.some((e) => e.item.kind === "text");
+    if (!x.moved && Math.hypot(p.x - x.origin.x, p.y - x.origin.y) < (hasText ? 3 : 1.5) / space.cssPerUnit()) return;
+    const corner = ["nw", "ne", "se", "sw"].includes(x.handle);
+    const result = frameTransform(
+      { ...x.start, handle: x.handle, origin: x.origin },
+      p,
+      hasText && corner ? { ...mods, shift: false, ctrl: false } : mods,
+    );
     if (!result) return;
+    if (hasText && !supportsTextTransform(result.m)) return;
     const changed = changesItems(result.m);
     if (!changed && !x.moved) return;
     if (!x.moved) {
       x.moved = true;
-      this.onTransientChange?.(new Set(x.originals.map((o) => o.item.id)));
+      if (!x.draft) this.onTransientChange?.(new Set(x.originals.map((o) => o.item.id)));
     }
     x.now = changed ? { quad: result.quad, pivot: result.pivot } : x.start;
     const now = performance.now();
     if (!final && now - x.lastApply < TRANSFORM_FRAME_MS) return;
     x.lastApply = now;
-    this.#previewTransform(x.originals, result.m, changed);
+    this.#previewTransform(x.originals, result.m, changed, x.draft);
+    if (x.originals.length === 1 && x.originals[0]!.item.kind === "text") {
+      const item = x.draft ? this.textDraft?.item : this.store.get(x.originals[0]!.item.id)?.item;
+      if (item) x.now = this.#textFrame(item);
+    }
     this.changed();
   }
 
   /** Show the selection transformed by `m` (reference space) without sending anything. */
-  #previewTransform(originals: readonly Entry[], m: Mat3, changed = true): void {
+  #previewTransform(originals: readonly Entry[], m: Mat3, changed = true, draft = false): void {
     for (const o of originals) {
-      if (!this.store.has(o.item.id)) continue;
+      if (!draft && !this.store.has(o.item.id)) continue;
       const item = changed ? transformItem(o.item, conjugate(m, this.#toRef(o.item))) : o.item;
-      this.store.put(item, o.state);
+      if (draft) {
+        if (this.textDraft) this.textDraft.item = item;
+      } else this.store.put(item, o.state);
     }
   }
 
@@ -1899,6 +1925,10 @@ export class Session implements ToolHost, RenderHost {
     if (!x) return;
     this.#xformMove(s, mods, true);
     this.#xform = null;
+    if (x.draft) {
+      this.changed();
+      return;
+    }
     if (!x.moved) {
       this.changed();
       return;
@@ -1961,10 +1991,11 @@ export class Session implements ToolHost, RenderHost {
 
   /** Apply a reference-space transform to the whole selection at once (flip, rotate, scale buttons). */
   transformSelection(m: Mat3): boolean {
-    if (this.#xform || !changesItems(m)) return false;
+    if (this.#xform || this.textDraft || !changesItems(m)) return false;
     const frame = this.selectionFrame();
     if (!frame || !frame.entries.every((e) => this.#modifiable(e, e.item.role === "mask"))) return false;
     const entries = this.#withLinkedMasks(frame.entries);
+    if (entries.some((e) => e.item.kind === "text") && !supportsTextTransform(m)) return false;
     this.#previewTransform(entries, m);
     this.#commitTransform(entries, transformFrame(frame, m));
     return true;
@@ -2034,8 +2065,35 @@ export class Session implements ToolHost, RenderHost {
     return kept.length > 0;
   }
 
-  /** Commit a text item from the text editor. */
-  commitText(req: TextRequest, text: string, textWidth?: number): boolean {
+  /** A draft participates in the same frame/gesture pipeline without entering the store. */
+  beginTextDraft(req: TextRequest): void {
+    this.cancelGesture();
+    const item =
+      req.original ??
+      this.makeItem(req.target, "text", "text", req.size, [req.point.x, req.point.y, 0.5], {
+        text: "",
+        color: req.color,
+      });
+    // A new item's lifetime starts on commit, not while the user is still typing.
+    if (!req.original) item.expiresAt = null;
+    this.textDraft = { req, item, composing: false };
+    this.setEditingText(req.original?.id ?? null);
+  }
+
+  updateTextDraft(patch: { text?: string; textWidth?: number }): void {
+    if (!this.textDraft) return;
+    this.textDraft.item = { ...this.textDraft.item, ...patch };
+    this.changed();
+  }
+
+  endTextDraft(): void {
+    if (this.#xform?.draft) this.cancelGesture();
+    this.textDraft = null;
+    this.setEditingText(null);
+  }
+
+  /** Commit text and draft geometry together as one history entry. */
+  commitText(req: TextRequest, text: string, textWidth?: number, geometry?: ScribbleItem): boolean {
     if (this.scene?.id !== req.scene) return false;
     const clean = cleanText(text);
     const width =
@@ -2055,7 +2113,13 @@ export class Session implements ToolHost, RenderHost {
         return false;
       }
       const before = entry.item;
-      if (clean === before.text && width === before.textWidth) return true;
+      const geometryChanged =
+        geometry &&
+        (geometry.size !== before.size ||
+          (geometry.textRotation ?? 0) !== (before.textRotation ?? 0) ||
+          JSON.stringify(geometry.points) !== JSON.stringify(before.points) ||
+          JSON.stringify(geometry.erase) !== JSON.stringify(before.erase));
+      if (clean === before.text && width === before.textWidth && !geometryChanged) return true;
       if (before.expiresAt === null && !activeGM()) {
         this.notify("warn", "Notify.NoGM");
         return false;
@@ -2065,9 +2129,25 @@ export class Session implements ToolHost, RenderHost {
         this.history.record({ type: "delete", items: [before] });
         this.selectedId = null;
       } else {
-        const after = { ...before, text: clean, revision: before.revision + 1 };
-        if (width === undefined) delete after.textWidth;
-        else after.textWidth = width;
+        const candidate = { ...before, text: clean, revision: before.revision + 1 };
+        if (geometry) {
+          candidate.points = geometry.points;
+          candidate.size = geometry.size;
+          candidate.textRotation = geometry.textRotation;
+          candidate.erase = geometry.erase;
+        }
+        if (width === undefined) delete candidate.textWidth;
+        else candidate.textWidth = width;
+        const ctx = this.#ctx(this.scene!, before.author, before.expiresAt === null);
+        const after =
+          inExtent(candidate.points, candidate.mode, ctx) &&
+          (candidate.erase ?? []).every((m) => inExtent(m.points, candidate.mode, ctx))
+            ? sanitizeItem(toWire(candidate), { ...ctx, allowExpired: true })
+            : null;
+        if (!after) {
+          this.notify("warn", "Notify.TransformPartial");
+          return false;
+        }
         if (!this.#replaceItems([after])) return false;
         this.history.record({ type: "update", before: [before], after: [after] });
       }
@@ -2080,11 +2160,25 @@ export class Session implements ToolHost, RenderHost {
       return false;
     }
     const p = req.point;
-    const item = this.makeItem(req.target, "text", "text", req.size, [p.x, p.y, 0.5], { text: clean, style: {} });
+    const item = this.makeItem(
+      req.target,
+      "text",
+      "text",
+      geometry?.size ?? req.size,
+      geometry?.points ?? [p.x, p.y, 0.5],
+      { text: clean, style: {} },
+    );
+    if (geometry?.textRotation) item.textRotation = geometry.textRotation;
     item.color = req.color;
     if (width !== undefined) item.textWidth = width;
     if (this.prefs.halo) item.style.halo = true;
-    this.commit(item);
+    const ctx = this.#ctx(this.scene!, game.user.id, item.expiresAt === null);
+    const valid = inExtent(item.points, item.mode, ctx) ? sanitizeItem(toWire(item), ctx) : null;
+    if (!valid || !this.#modifiable({ item: valid, state: "temp", bounds: itemBounds(valid), seq: -1 })) {
+      this.notify("warn", "Notify.TransformPartial");
+      return false;
+    }
+    this.commit(valid);
     if (!this.store.has(item.id)) return false;
     this.selectedId = item.id;
     this.changed();

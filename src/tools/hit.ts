@@ -2,6 +2,7 @@ import { boundsIntersect, distToPolyline, pointInPolygon } from "../core/geometr
 import type { Bounds } from "../core/geometry.ts";
 import type { Entry } from "../core/store.ts";
 import type { ScribbleItem } from "../core/types.ts";
+import { layoutText, textToLocal } from "../core/text-layout.ts";
 import { ellipsePolyline, rectPolyline } from "../brush/shapes.ts";
 
 /** Geometry used for hit tests: a flat `[x, y, z]` polyline and whether it is closed/filled. */
@@ -31,7 +32,11 @@ export function hitItem(entry: Entry, x: number, y: number, r: number): boolean 
   const b = entry.bounds;
   if (x < b[0] - r || x > b[2] + r || y < b[1] - r || y > b[3] + r) return false;
   const item = entry.item;
-  if (item.kind === "text") return true; // bounds are the text box
+  if (item.kind === "text") {
+    const p = textToLocal(item, x, y);
+    const b = layoutText(item).bounds;
+    return p.x >= b[0] - r && p.x <= b[2] + r && p.y >= b[1] - r && p.y <= b[3] + r;
+  }
   const { flat, closed, filled } = outlineOf(item);
   if (filled && pointInPolygon(x, y, flat)) return true;
   const reach = r + item.size / 2;

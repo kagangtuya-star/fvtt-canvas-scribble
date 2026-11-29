@@ -120,6 +120,7 @@ export class GuidesOverlay {
 
   refresh(): void {
     const s = this.#session;
+    this.element.classList.toggle("cs-editing-text", !!s.textDraft);
     const mode = s.effective().mode;
     const sym = s.prefs.symmetry !== "none";
     const frame = s.selectionFrame();
@@ -132,8 +133,8 @@ export class GuidesOverlay {
       this.#actions.hidden = true;
       return;
     }
-    if (rulers) this.#renderRulers(mode);
-    if (sym) this.#renderSymmetry(mode);
+    if (rulers && !s.textDraft) this.#renderRulers(mode);
+    if (sym && !s.textDraft) this.#renderSymmetry(mode);
     this.#renderSelection(frame);
     if (region) this.#renderRegion(region);
   }
@@ -296,8 +297,8 @@ export class GuidesOverlay {
 
   #renderSelection(frame: ReturnType<Session["selectionFrame"]>): void {
     const s = this.#session;
-    const editing = frame?.entries.some((e) => e.item.id === s.editingTextId);
-    if (!frame || editing) {
+    const editing = !!s.textDraft;
+    if (!frame) {
       this.#actions.hidden = true;
       this.#actionsKey = "";
       return;
@@ -311,9 +312,12 @@ export class GuidesOverlay {
     this.#svg.append(svg("polygon", { points: q.map((p) => `${p.x},${p.y}`).join(" "), class: "cs-sel-frame" }));
     const single = frame.entries.length === 1 ? frame.entries[0]!.item : null;
     const textOnly = frame.entries.every((e) => e.item.kind === "text");
+    const hasText = frame.entries.some((e) => e.item.kind === "text");
     const busy = s.transforming;
 
-    const bind = (el: SVGElement, handle: TransformHandle) =>
+    const bind = (el: SVGElement, handle: TransformHandle) => {
+      el.setAttribute("data-cs-handle", handle);
+      if (editing) el.setAttribute("data-cs-text-edit-control", "");
       draggable(el, {
         start: (e) => s.startTransformHandle(handle, e.clientX, e.clientY, mods(e)),
         move: (e) => s.pointerMove([sample(e)], mods(e)),
@@ -323,11 +327,18 @@ export class GuidesOverlay {
           s.changed();
         },
       });
+    };
+
+    if (textOnly) {
+      const border = svg("polygon", { points: q.map((p) => `${p.x},${p.y}`).join(" "), class: "cs-sel-move" });
+      bind(border, "move");
+      this.#svg.append(border);
+    }
 
     // Rotation handle: outward from the top edge.
     const top = framePoint(q, 0.5, 0);
     const mid = framePoint(q, 0.5, 0.5);
-    if (!textOnly) {
+    {
       const dx = top.x - mid.x;
       const dy = top.y - mid.y;
       const len = Math.hypot(dx, dy) || 1;
@@ -350,7 +361,7 @@ export class GuidesOverlay {
         if (handle === "w") bound = "width-left";
         else if (handle === "e") bound = "width-right";
         else continue;
-      } else if (textOnly && edge) continue;
+      } else if (hasText && edge) continue;
       const p = framePoint(q, local.x, local.y);
       const knob = svg("rect", {
         x: p.x - 5,
@@ -364,7 +375,9 @@ export class GuidesOverlay {
       const tip = svg("title");
       tip.textContent = bound.startsWith("width-")
         ? t("Text.Resize")
-        : t(edge ? "Select.EdgeHint" : "Select.CornerHint");
+        : hasText
+          ? t("Text.Scale")
+          : t(edge ? "Select.EdgeHint" : "Select.CornerHint");
       knob.append(tip);
       bind(knob, bound);
       this.#svg.append(knob);
@@ -385,7 +398,7 @@ export class GuidesOverlay {
     }
 
     // Quick actions below the frame.
-    if (busy) {
+    if (busy || editing) {
       this.#actions.hidden = true;
       return;
     }
@@ -411,14 +424,15 @@ export class GuidesOverlay {
   #buildActions(single: ScribbleItem | null): void {
     const s = this.#session;
     const bar = this.#actions;
+    const hasText = s.selectedEntries().some((e) => e.item.kind === "text");
     bar.className = `cs-select-actions themed ${themeClass()}`;
     const row = h(
       "div",
       { class: "cs-select-row" },
       iconButton("fa-solid fa-clone", t("Select.Duplicate"), () => s.duplicateSelected()),
       iconButton("fa-solid fa-fill-drip", t("Select.Recolor"), () => s.recolorSelected(s.color())),
-      iconButton("fa-solid fa-left-right", t("Select.FlipH"), () => s.flipSelection("h")),
-      iconButton("fa-solid fa-up-down", t("Select.FlipV"), () => s.flipSelection("v")),
+      iconButton("fa-solid fa-left-right", t("Select.FlipH"), () => s.flipSelection("h"), { disabled: hasText }),
+      iconButton("fa-solid fa-up-down", t("Select.FlipV"), () => s.flipSelection("v"), { disabled: hasText }),
       iconButton("fa-solid fa-rotate-right", t("Select.Rotate90"), () => s.rotateSelection(90)),
       iconButton(
         "fa-solid fa-sliders",

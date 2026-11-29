@@ -19,7 +19,7 @@ import {
   translate,
 } from "../core/matrix.ts";
 import type { Mat3, Pt } from "../core/matrix.ts";
-import { layoutText } from "../core/text-layout.ts";
+import { layoutText, textRadians, textToWorld } from "../core/text-layout.ts";
 import type { BrushId, ScribbleItem } from "../core/types.ts";
 
 /**
@@ -81,26 +81,39 @@ export function transformItem(item: ScribbleItem, m: Mat3, opts: TransformOption
   if (item.kind === "text") {
     const x = item.points[0]!;
     const y = item.points[1]!;
-    const size = Math.max(0.5, Math.round(item.size * k * 10) / 10);
+    const size = identityLinear
+      ? item.size
+      : Math.max(0.1, Math.min(item.mode === "screen" ? 400 : 5000, Math.round(item.size * k * 10) / 10));
     const f = size / item.size;
-    if (axisAligned && j[0] > 0 && j[3] > 0) {
-      const [nx, ny] = apply(m, x, y);
-      points = [nx, ny, item.points[2] ?? 0.5];
-    } else {
-      // Text never rotates: keep the box centred on the transformed centre.
-      const layout = layoutText(item);
-      const [nx, ny] = apply(m, x + layout.width / 2, y + layout.height / 2);
-      points = [nx - (layout.width * f) / 2, ny - (layout.height * f) / 2, item.points[2] ?? 0.5];
-    }
-    const next: ScribbleItem = { ...item, size, points: q(points) };
-    if (item.textWidth !== undefined) next.textWidth = item.textWidth * f;
+    const angle = identityLinear
+      ? (item.textRotation ?? 0)
+      : wrapDeg(roundDeg((mapAngle(j, textRadians(item)) * 180) / Math.PI));
+    const rad = (angle * Math.PI) / 180;
+    const layout = layoutText(item);
+    const center = textToWorld(item, layout.width / 2, layout.height / 2);
+    const [nx, ny] = apply(m, center.x, center.y);
+    const next: ScribbleItem = { ...item, size, points: [] };
+    if (angle) next.textRotation = angle;
+    else delete next.textRotation;
+    if (item.textWidth !== undefined)
+      next.textWidth = Math.max(1, Math.min(item.mode === "screen" ? 4000 : 100_000, item.textWidth * f));
+    const nextLayout = layoutText(next);
+    points = [
+      nx - (nextLayout.width * Math.cos(rad) - nextLayout.height * Math.sin(rad)) / 2,
+      ny - (nextLayout.width * Math.sin(rad) + nextLayout.height * Math.cos(rad)) / 2,
+      item.points[2] ?? 0.5,
+    ];
+    next.points = q(points);
     if (item.erase) {
-      // The text itself stays upright and scales uniformly; its masks must do the same.
-      const textMatrix: Mat3 = [f, 0, points[0]! - x * f, 0, f, points[1]! - y * f, 0, 0, 1];
+      const turn = rad - textRadians(item);
+      const c = f * Math.cos(turn);
+      const s = f * Math.sin(turn);
+      const textMatrix: Mat3 = [c, -s, next.points[0]! - x * c + y * s, s, c, next.points[1]! - x * s - y * c, 0, 0, 1];
       next.erase = item.erase.map((mask) => ({
         ...mask,
         points: q(mapPts(mask.points, textMatrix)),
         size: mask.size * f,
+        ...(mask.tip === "rect" ? { ang: roundDeg((mask.ang ?? 0) + (turn * 180) / Math.PI) } : {}),
       }));
     }
     if (opts.bump ?? true) next.revision = item.revision + 1;
@@ -170,6 +183,25 @@ export function transformItem(item: ScribbleItem, m: Mat3, opts: TransformOption
 
 /** Does `m` move anything at all? */
 export const changesItems = (m: Mat3): boolean => !isIdentity(m);
+
+/** Editable text supports translation, rotation and uniform positive scaling, without skew or reflection. */
+export function supportsTextTransform(m: Mat3): boolean {
+  if (!isAffine(m)) return false;
+  const [a, b, , c, d] = m;
+  const len = a! * a! + c! * c!;
+  const eps = 1e-8 * Math.max(1, len);
+  return a! * d! - b! * c! > 0 && Math.abs(len - b! * b! - d! * d!) < eps && Math.abs(a! * b! + c! * d!) < eps;
+}
+
+/** Width changes reflow along the text's own horizontal axis; the opposite edge remains fixed. */
+export function resizeTextWidth(item: ScribbleItem, width: number, left = false): ScribbleItem {
+  width = Math.max(1, Math.min(item.mode === "screen" ? 4000 : 100_000, width));
+  const dx = left ? layoutText(item).width - width : 0;
+  const a = textRadians(item);
+  const next = transformItem(item, translate(dx * Math.cos(a), dx * Math.sin(a)));
+  next.textWidth = width;
+  return next;
+}
 
 /* -------------------------------------------- */
 /*  Free transform frame                        */

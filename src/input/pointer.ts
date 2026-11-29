@@ -22,6 +22,9 @@ export class PointerInput {
   #penSeen = false;
   #touches = new Set<number>();
   #last: ClientSample | null = null;
+  #origin: ClientSample | null = null;
+  #dragged = false;
+  #lastDragTime = -Infinity;
   /** Latest pointer position over the board (cursor preview). */
   onPointer: ((cx: number, cy: number, over: boolean, pointerType: string) => void) | null = null;
   readonly #handlers: [string, EventListener, AddEventListenerOptions][];
@@ -43,7 +46,12 @@ export class PointerInput {
             !this.#onBoard(event) ||
             !this.#enabled() ||
             event.button !== 0 ||
-            this.#session.effective().tool !== "select"
+            !["select", "text"].includes(this.#session.effective().tool) ||
+            event.shiftKey ||
+            event.ctrlKey ||
+            event.metaKey ||
+            event.altKey ||
+            event.timeStamp - this.#lastDragTime < 500
           )
             return;
           if (
@@ -124,6 +132,8 @@ export class PointerInput {
     this.#swallow(e);
     this.#active = e.pointerId;
     this.#last = s;
+    this.#origin = s;
+    this.#dragged = false;
     try {
       (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
     } catch {
@@ -144,6 +154,8 @@ export class PointerInput {
     const events = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
     const samples = (events.length ? events : [e]).map((ev) => PointerInput.sample(ev));
     this.#last = samples.at(-1) ?? this.#last;
+    if (this.#origin && samples.some((s) => Math.hypot(s.cx - this.#origin!.cx, s.cy - this.#origin!.cy) >= 3))
+      this.#dragged = true;
     this.#session.pointerMove(samples, PointerInput.mods(e));
     this.onPointer?.(e.clientX, e.clientY, true, e.pointerType);
   }
@@ -154,6 +166,8 @@ export class PointerInput {
     this.#swallow(e);
     this.#active = null;
     const s = PointerInput.sample(e);
+    if (this.#dragged || (this.#origin && Math.hypot(s.cx - this.#origin.cx, s.cy - this.#origin.cy) >= 3))
+      this.#lastDragTime = e.timeStamp;
     this.#session.pointerUp(s, PointerInput.mods(e));
     if (this.#session.hold === "eraser" && e.pointerType === "pen" && e.button === 5) this.#session.hold = null;
     try {

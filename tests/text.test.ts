@@ -5,7 +5,12 @@ import { MODULE_ID } from "../src/constants.ts";
 import { quantizePoints } from "../src/core/codec.ts";
 import { sanitizeItem, toWire } from "../src/core/sanitize.ts";
 import { ScreenSpace } from "../src/core/space.ts";
-import { cleanText, layoutText } from "../src/core/text-layout.ts";
+import { cleanText, layoutText, textQuad, textToWorld } from "../src/core/text-layout.ts";
+import { itemBounds } from "../src/core/store.ts";
+import { hitItem } from "../src/tools/hit.ts";
+import { regionHit } from "../src/tools/lasso.ts";
+import { rotate, scale } from "../src/core/matrix.ts";
+import { transformItem } from "../src/tools/transform.ts";
 import type { MeasureText } from "../src/core/text-layout.ts";
 import { Session } from "../src/session.ts";
 import type { TextRequest } from "../src/session.ts";
@@ -77,6 +82,38 @@ describe("text layout", () => {
     assert.equal(sanitizeItem({ ...wire, mode: "screen", textWidth: 1e9 }, ctx)?.textWidth, 4000);
     assert.equal(scaleItem(item, 0, 0, 2, 2).textWidth, 160);
     assert.equal(scaleItem(item, 0, 0, 2, 2).size, item.size * 2);
+  });
+
+  it("round-trips normalized rotation and defaults old or malformed items to zero", () => {
+    const ctx = { author: ALICE, scene: SCENE, now: 1_000_000, allowPermanent: true };
+    const wire = toWire(makeItem({ kind: "text", tool: "text", text: "旋转", textRotation: 450 }));
+    assert.equal(sanitizeItem(wire, ctx)?.textRotation, 90);
+    assert.equal(sanitizeItem({ ...wire, textRotation: 179.99 }, ctx)?.textRotation, -180);
+    for (const textRotation of [undefined, NaN, Infinity, "90", 360]) {
+      assert.equal(sanitizeItem({ ...wire, textRotation }, ctx)?.textRotation, undefined);
+    }
+  });
+
+  it("hits the rotated box precisely and uses its quad for marquee/lasso selection", () => {
+    const item = makeItem({
+      kind: "text",
+      tool: "text",
+      text: "旋转文字",
+      size: 20,
+      textWidth: 200,
+      textRotation: 45,
+      points: [100, 100, 0.5],
+    });
+    const entry = { item, state: "temp" as const, bounds: itemBounds(item), seq: 0 };
+    const center = textToWorld(item, 100, 12);
+    assert.equal(hitItem(entry, center.x, center.y, 0), true);
+    const [x0, , , y1] = entry.bounds;
+    assert.equal(hitItem(entry, x0 + 1, y1 - 1, 0), false);
+    const cornerRegion = [x0, y1 - 2, 0.5, x0 + 2, y1 - 2, 0.5, x0 + 2, y1, 0.5, x0, y1, 0.5];
+    assert.equal(regionHit(entry, cornerRegion, "touch"), false);
+    const q = textQuad(item).flatMap((p) => [p.x, p.y, 0.5]);
+    assert.equal(regionHit(entry, q, "contain"), true);
+    assert.equal(regionHit(entry, q, "touch"), true);
   });
 });
 
@@ -214,7 +251,7 @@ describe("text editing session", () => {
     assert.equal(session.commitText({ ...req, scene: "OtherScene" }, "wrong"), false);
   });
 
-  it("edits through the Text tool and moves or wraps text through Select", (t) => {
+  it("selects and drags with Text, opens editing explicitly, and wraps with Select", (t) => {
     const { session, item } = setup(t);
     let opened: TextRequest | undefined;
     session.onTextRequest = (req) => {
@@ -237,8 +274,151 @@ describe("text editing session", () => {
     session.undo();
     assert.equal(session.store.get(item.id)?.item.textWidth, undefined);
     session.prefs.tool = "text";
+    opened = undefined;
     assert.equal(session.pointerDown(point(121, 131), mods), true);
-    assert.equal(opened?.original?.id, item.id);
+    assert.equal(opened, undefined);
+    assert.equal(session.selectedId, item.id);
+    session.pointerUp(point(141, 151), mods);
+    assert.deepEqual(session.store.get(item.id)?.item.points, quantizePoints([140, 150, 0.5]));
+    assert.equal(session.editTextAt(point(141, 151)), true);
+    assert.equal((opened as TextRequest | undefined)?.original?.id, item.id);
+  });
+
+  it("transforms a draft locally and commits content and geometry as one undoable update", (t) => {
+    const { session, item, request, sent } = setup(t);
+    const req = request();
+    session.beginTextDraft(req);
+    session.updateTextDraft({ text: "新内容", textWidth: 80 });
+    assert.equal(session.startTransformHandle("move", 100, 100), true);
+    session.pointerUp({ cx: 130, cy: 140, time: 0, pressure: 0.5, pointerType: "mouse" }, { shift: false, alt: false });
+    const draft = session.textDraft!.item;
+    assert.deepEqual(draft.points, quantizePoints([130, 140, 0.5]));
+    assert.equal(session.store.get(item.id)!.item, item);
+    assert.equal(sent.length, 0);
+    assert.equal(session.history.size.undo, 0);
+    assert.equal(session.commitText(req, draft.text!, draft.textWidth, draft), true);
+    session.endTextDraft();
+    assert.equal(sent.length, 1);
+    assert.equal(session.history.size.undo, 1);
+    assert.equal(session.store.get(item.id)!.item.text, "新内容");
+    assert.deepEqual(session.store.get(item.id)!.item.points, draft.points);
+    session.undo();
+    assert.deepEqual(session.store.get(item.id)!.item, item);
+    session.redo();
+    assert.deepEqual(session.store.get(item.id)!.item.points, draft.points);
+  });
+
+  it("shows a new draft frame without creating an item, and cancels gestures before discarding drafts", (t) => {
+    const { session, request, sent } = setup(t);
+    const req = request();
+    delete req.original;
+    session.beginTextDraft(req);
+    assert.equal(session.selectionFrame()!.entries[0]!.item.text, "");
+    assert.equal(session.store.size, 1);
+    const original = session.textDraft!.item;
+    session.updateTextDraft({ text: "可复制的草稿" });
+    session.startTransformHandle("move", 100, 100);
+    session.pointerMove([{ cx: 140, cy: 120, time: 0, pressure: 0.5, pointerType: "mouse" }], {
+      shift: false,
+      alt: false,
+    });
+    assert.notDeepEqual(session.textDraft!.item.points, original.points);
+    session.cancelGesture();
+    assert.deepEqual(session.textDraft!.item.points, original.points);
+    assert.equal(session.textDraft!.item.text, "可复制的草稿");
+    session.endTextDraft();
+    assert.equal(session.textDraft, null);
+    assert.equal(sent.length, 0);
+    assert.equal(session.history.size.undo, 0);
+  });
+
+  it("rotates through the shared frame, keeps geometry after reselection, and supports undo", (t) => {
+    const { session, item, sent } = setup(t);
+    session.selectedId = item.id;
+    assert.equal(session.rotateSelection(90), true);
+    const next = session.store.get(item.id)!.item;
+    assert.equal(next.textRotation, 90);
+    session.clearSelection();
+    session.selectedId = item.id;
+    const frame = session.selectionFrame()!;
+    assert.ok(Math.abs(frame.quad[1]!.x - frame.quad[0]!.x) < 0.001);
+    assert.ok(frame.quad[1]!.y > frame.quad[0]!.y);
+    assert.equal(sent[0]?.item.textRotation, 90);
+    session.undo();
+    assert.deepEqual(session.store.get(item.id)!.item, item);
+  });
+
+  it("reflows rotated text along its local axis with the opposite top edge fixed", (t) => {
+    const { session, item } = setup(t);
+    const rotated = { ...item, textRotation: 90, textWidth: 80 };
+    session.store.put(rotated, "temp");
+    session.selectedId = item.id;
+    const right = textToWorld(rotated, 80, 0);
+    session.startTransformHandle("width-left", 100, 100);
+    session.pointerUp({ cx: 100, cy: 120, time: 0, pressure: 0.5, pointerType: "mouse" }, { shift: false, alt: false });
+    const next = session.store.get(item.id)!.item;
+    assert.equal(next.textWidth, 60);
+    assert.equal(next.size, item.size);
+    const after = textToWorld(next, 60, 0);
+    assert.ok(Math.hypot(right.x - after.x, right.y - after.y) < 0.001);
+    assert.deepEqual(
+      session.selectionFrame()!.quad,
+      textQuad(next).map((p) => ({ x: p.x - 500, y: p.y - 500 })),
+    );
+  });
+
+  it("keeps text proportional, rejects unsupported transforms and preserves IME drafts", (t) => {
+    const { session, item, request } = setup(t);
+    session.selectedId = item.id;
+    assert.equal(session.transformSelection(scale(2, 1)), false);
+    assert.equal(session.flipSelection("h"), false);
+    assert.equal(session.startTransformHandle("n", 100, 100), false);
+    session.beginTextDraft(request());
+    session.textDraft!.composing = true;
+    assert.equal(session.startTransformHandle("rotate", 100, 100), false);
+    session.textDraft!.composing = false;
+    const before = session.selectionFrame()!;
+    const se = before.quad[2]!;
+    const client = { x: se.x + 500, y: se.y + 500 };
+    session.startTransformHandle("se", client.x, client.y);
+    session.pointerUp(
+      { cx: client.x + 80, cy: client.y + 20, time: 0, pressure: 0.5, pointerType: "mouse" },
+      { shift: true, ctrl: true, alt: false },
+    );
+    const next = session.textDraft!.item;
+    assert.ok(next.size > item.size);
+    assert.equal(next.textRotation, undefined);
+    assert.equal(session.store.get(item.id)!.item, item);
+  });
+
+  it("keeps a transformed draft on remote conflict and creates rotated text at the draft position", (t) => {
+    const { session, item, request } = setup(t);
+    const req = request();
+    const draft = transformItem(item, rotate(Math.PI / 2));
+    session.store.put({ ...item, text: "remote", revision: 1 }, "temp");
+    assert.equal(session.commitText(req, "draft", undefined, draft), false);
+    assert.equal(session.store.get(item.id)!.item.text, "remote");
+    delete req.original;
+    assert.equal(session.commitText(req, "created", undefined, draft), true);
+    assert.equal(session.selectedEntry()!.item.textRotation, 90);
+    assert.deepEqual(session.selectedEntry()!.item.points, draft.points);
+  });
+
+  it("starts new-text lifetime on commit and rejects transformed geometry beyond the allowed extent", (t) => {
+    const { session, request, game } = setup(t);
+    const req = request();
+    delete req.original;
+    session.beginTextDraft(req);
+    game.time.serverTime += 120_000;
+    session.updateTextDraft({ text: "long draft" });
+    assert.equal(session.startTransformHandle("move", 100, 100), true);
+    session.cancelGesture();
+    const draft = session.textDraft!.item;
+    assert.equal(session.commitText(req, draft.text!, undefined, { ...draft, points: [1e20, 1e20, 0.5] }), false);
+    assert.equal(session.commitText(req, draft.text!, undefined, draft), true);
+    const next = session.selectedEntry()!.item;
+    assert.equal(next.createdAt, game.time.serverTime);
+    assert.ok(next.expiresAt! > game.time.serverTime);
   });
 
   it("queues permanent edits through the active GM without changing the author", async (t) => {
@@ -255,10 +435,18 @@ describe("text editing session", () => {
 
   it("receives text updates with width, authenticates the owner and rejects another player's update", (t) => {
     const { session, item, deliver } = setup(t, true);
-    const changed = toWire({ ...item, text: "remote\n中文", textWidth: 30, revision: 1, author: BOB });
+    const changed = toWire({
+      ...item,
+      text: "remote\n中文",
+      textWidth: 30,
+      textRotation: 35,
+      revision: 1,
+      author: BOB,
+    });
     deliver({ v: 1, t: "u", scene: SCENE, item: changed }, ALICE);
     assert.equal(session.store.get(item.id)?.item.text, "remote\n中文");
     assert.equal(session.store.get(item.id)?.item.textWidth, 30);
+    assert.equal(session.store.get(item.id)?.item.textRotation, 35);
     assert.equal(session.store.get(item.id)?.item.author, ALICE);
     deliver({ v: 1, t: "u", scene: SCENE, item: { ...changed, text: "forged", revision: 2 } }, BOB);
     assert.equal(session.store.get(item.id)?.item.text, "remote\n中文");

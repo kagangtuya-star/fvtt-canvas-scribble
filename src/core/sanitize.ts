@@ -263,6 +263,10 @@ export function sanitizeItem(raw: unknown, ctx: SanitizeContext): ScribbleItem |
     item.text = text;
     const width = optNum(r.textWidth, 1, mode === "screen" ? 4000 : 100_000);
     if (width !== undefined) item.textWidth = width;
+    if (typeof r.textRotation === "number" && Number.isFinite(r.textRotation)) {
+      const angle = Math.round((((((r.textRotation + 180) % 360) + 360) % 360) - 180) * 10) / 10;
+      if (angle) item.textRotation = angle === 180 ? -180 : angle;
+    }
   }
   if (mode === "screen") {
     const a = Array.isArray(r.anchor) ? r.anchor : [0, 0];
