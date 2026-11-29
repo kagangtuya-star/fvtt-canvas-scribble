@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CanvasScribble — Layer Blend Matrix</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 18px;
+        background: #17161e;
+        color: #efe6d8;
+        font-family: system-ui, sans-serif;
+      }
+      h1 {
+        font-size: 18px;
+        margin: 0 0 8px;
+      }
+      p {
+        margin: 0 0 14px;
+        font-size: 13px;
+        opacity: 0.78;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr));
+        gap: 12px;
+      }
+      .card {
+        padding: 10px;
+        border: 1px solid #302831;
+        border-radius: 6px;
+        background: #0f0e16;
+      }
+      .card h2 {
+        margin: 0 0 6px;
+        font-size: 13px;
+        display: flex;
+        justify-content: space-between;
+      }
+      .pair {
+        display: flex;
+        gap: 8px;
+      }
+      .col {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 4px;
+        font-size: 11px;
+        opacity: 0.85;
+      }
+      canvas {
+        border: 1px solid #3a3542;
+        border-radius: 3px;
+        max-width: 100%;
+        height: auto;
+      }
+      .delta {
+        font-family: ui-monospace, monospace;
+        font-size: 11px;
+        opacity: 0.75;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>CanvasScribble — Layer Blend Mode Matrix</h1>
+    <p>
+      Pixel comparison of Canvas2D, the TypeScript reference, and the PIXI 7 WebGL backdrop filter for advanced modes.
+    </p>
+    <p id="gpu-status" role="status"></p>
+    <div id="matrix" class="grid"></div>
+    <script src="https://pixijs.download/v7.4.3/pixi.min.js"></script>
+    <script type="module" src="./dev/layers.js"></script>
+  </body>
+</html>
