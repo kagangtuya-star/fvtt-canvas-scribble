@@ -516,9 +516,18 @@ class SimKeybindings {
 
 class SimSettings {
   #defs = new Map<string, any>();
+  #menus = new Map<string, any>();
   #prefix = `cs-harness-settings:`;
   register(module: string, key: string, config: any) {
     this.#defs.set(`${module}.${key}`, config);
+  }
+  registerMenu(module: string, key: string, config: any) {
+    this.#menus.set(`${module}.${key}`, config);
+  }
+  openMenu(id: string) {
+    const menu = this.#menus.get(id);
+    if (!menu || (menu.restricted && !G.game.user.isGM)) return;
+    return new menu.type().render({ force: true });
   }
   #storageKey(id: string) {
     const def = this.#defs.get(id);

@@ -42,11 +42,13 @@ function buildPanel(me: { id: string; name: string }) {
     return `<a href="?${p}" target="_blank">${label}</a>`;
   };
   panel.innerHTML = `<b>${me.name}</b> · open: ${link({ user: "gm" }, "GM")} ${link({ user: "alice" }, "Alice")} ${link({ user: "bob" }, "Bob")}
-    · <button data-a="fog">fog</button> <button data-a="redraw">redraw</button> <button data-a="reset">reset scene</button>`;
+    · <button data-a="fog">fog</button> <button data-a="redraw">redraw</button> <button data-a="reset">reset scene</button>
+    <button data-a="blend-test">blend test</button>`;
   panel.addEventListener("click", async (e) => {
     const a = (e.target as HTMLElement).dataset.a;
     if (a === "fog") G.canvas.fog.visible = !G.canvas.fog.visible;
     if (a === "redraw") await G.canvas.draw();
+    if (a === "blend-test") await G.game.settings.openMenu("canvas-scribble.advancedBlendTest");
     if (a === "reset") {
       localStorage.removeItem("cs-harness-scene");
       await clearSimFiles();

@@ -1,15 +1,19 @@
 import { LAYER_NAME, MODULE_ID } from "./constants.ts";
 import { clearTextLayoutCache } from "./core/text-layout.ts";
+import { canvasRenderer } from "./foundry/compat.ts";
 import { registerKeybindings } from "./foundry/keybindings.ts";
 import { defineLayer, syncControlTool } from "./foundry/layer.ts";
 import * as settings from "./foundry/settings.ts";
 import { PointerInput } from "./input/pointer.ts";
 import type { ClearScope } from "./net/protocol.ts";
+import { benchmarkBlend, blendBenchmarkSize, waitForBlendRetry } from "./render/blend-benchmark.ts";
 import { SceneRenderer } from "./render/renderer.ts";
 import { stats } from "./render/stats.ts";
 import { Session } from "./session.ts";
 import type { Prefs, ToolId } from "./state/prefs.ts";
 import { TOOL_IDS } from "./state/prefs.ts";
+import { showBlendDialog } from "./ui/blend-dialog.ts";
+import { BlendGuide } from "./ui/blend-guide.ts";
 import { openClearMenu, runClear } from "./ui/clear-menu.ts";
 import { BrushCursor } from "./ui/cursor.ts";
 import { GuidesOverlay } from "./ui/guides.ts";
@@ -38,6 +42,22 @@ interface App {
 }
 
 let app: App | null = null;
+
+const testRenderer = () =>
+  typeof canvas !== "undefined" && canvas?.ready && canvas.scene ? canvasRenderer() : undefined;
+const blendGuide = new BlendGuide({
+  ready: () => !!(game.ready && app?.renderer && testRenderer() && !document.hidden),
+  seen: settings.blendGuideSeen,
+  enabled: settings.advancedBlend,
+  markSeen: settings.markBlendGuideSeen,
+  write: settings.setAdvancedBlend,
+  show: (current, actions) => showBlendDialog(current, testRenderer, actions),
+  measure: (signal) => {
+    const renderer = testRenderer();
+    return benchmarkBlend(renderer, blendBenchmarkSize(renderer), signal);
+  },
+  waitToRetry: (signal) => waitForBlendRetry(testRenderer(), signal),
+});
 
 const layer = (): { active: boolean; activate(o?: object): unknown } | undefined => (canvas as any)?.[LAYER_NAME];
 
@@ -80,7 +100,7 @@ function boardEnabled(): boolean {
 }
 
 Hooks.once("init", () => {
-  settings.registerSettings();
+  settings.registerSettings(() => blendGuide.open());
   registerKeybindings(() => app?.session ?? null, {
     onHoldChange: () => {
       refreshUI();
@@ -189,9 +209,16 @@ Hooks.on("canvasReady", () => {
     };
   }
   refreshUI();
+  blendGuide.schedule();
+});
+
+Hooks.once("ready", () => blendGuide.schedule());
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) blendGuide.schedule();
 });
 
 Hooks.on("canvasTearDown", () => {
+  blendGuide.sceneUnloaded();
   if (!app) return;
   app.text.cancel();
   app.renderer?.destroy();

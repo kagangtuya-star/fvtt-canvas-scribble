@@ -323,6 +323,29 @@ on the map is the result of brush ↔ paper exchange and fluid physics. Code in 
   is opt-in (`advancedBlend` client setting, off by default until verified in real Foundry). Wet media sits as a fixed
   node at the bottom of `below`, supporting visibility and exact Kubelka–Munk opacity (`lerp(map, R + T²·map, α)`).
   Merge down is offered only when both layers' settings and the existing stroke timestamps preserve their appearance.
+- **Advanced blend test** (`ui/blend-guide.ts`, `ui/blend-dialog.ts`, `render/blend-benchmark.ts`): once `ready` and
+  `canvasReady` make the first scene usable, the guide leaves a short delay for the initial render. The hidden
+  `advancedBlendGuideSeen` client flag records presentation, including dismissal. Clients that already enabled
+  `advancedBlend` skip the prompt. Players and GMs can reopen it through **Advanced blend: test and preview** in
+  module settings. Only an explicit choice updates `advancedBlend` through its normal settings change callback.
+- **Benchmark scope.** The three side-by-side previews draw fixed local artwork with the real backdrop filter or
+  the W3C reference; drawing and readback are outside the timed runs. The benchmark uses the client's WebGL
+  renderer at its physical drawing buffer size: an opaque ground, one fixed ink texture and one Overlay blend
+  segment. It draws to an isolated single-sample target using its own filter pool. The off path uses normal
+  sprite blending; the on path must execute the framebuffer copy and shader in `backdrop-blend.ts`. The renderer's
+  target, projection and state are restored after each submission without emitting Foundry scene render events.
+  No Scene data is read into the test artwork or changed by the test.
+- **Timing.** After the pixel sanity check, three full-size A/B warm-up pairs use the same GPU query path as the
+  test. Their results are discarded. Ten measured A/B pairs alternate submission order; medians, sample spread
+  and order bias decide whether an estimate is reportable. If a sample is disjoint or the statistics are unstable,
+  the attempt releases its resources and the dialog waits 1.5 seconds before starting a fresh attempt. The wait
+  and retry repeat while the dialog and scene remain active. Each attempt has its own 3.5 second deadline;
+  timeouts, failures, unsupported timing and differences below measurement precision end the sequence.
+  The percentage divides the median render time difference by the off median. It describes this fixed blend
+  workload, not Foundry FPS or the relative cost of rendering a real map. No CPU timing fallback is used.
+  Requests above 8,847,360 physical pixels, unavailable queries and timeouts suppress the estimate. Resize stops
+  an active measurement. Hiding the tab, losing the context, unloading the scene or closing the window also
+  stops any pending retry.
 - **Item sprites** (live, temporary, pending, and stored marks from the first blend upward): sprites blend against
   the scene in drawing order. Each item is rasterised into its own canvas, sized to its bounds
   (capped at 4096 px edge / 8 Mpx), re-rasterised only when it changes or the zoom tier changes; alpha follows the

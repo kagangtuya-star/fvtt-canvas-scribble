@@ -130,9 +130,13 @@ export function isAdvancedBlend(blend: LayerBlend): boolean {
  * Create a PIXI v7 WebGL backdrop blend filter for an advanced W3C blend mode,
  * or `null` if the mode is native or backdrop copy is unsupported.
  */
-export function createBackdropBlendFilter(blend: LayerBlend, alpha: number): PIXI.Filter | null {
+export function createBackdropBlendFilter(
+  blend: LayerBlend,
+  alpha: number,
+  renderer?: PIXI.Renderer,
+): PIXI.Filter | null {
   if (!isAdvancedBlend(blend)) return null;
-  if (!detectBackdropBlendSupport()) return null;
+  if (!detectBackdropBlendSupport(renderer)) return null;
   const modeId = BLEND_MODE_ID[blend as keyof typeof BLEND_MODE_ID];
   if (!modeId) return null;
 

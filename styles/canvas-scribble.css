@@ -1,5 +1,87 @@
 /* CanvasScribble — styles built on Foundry v13/v14 UI variables (.ui-control, themes). */
 
+.cs-blend-dialog {
+  box-sizing: border-box;
+  width: min(580px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: 12px;
+  border: 1px solid var(--color-cool-4, #53515d);
+  border-radius: 6px;
+  background: var(--color-cool-5, #1d1d24);
+  color: var(--color-light-2, #f5f2ea);
+  font: 14px / 1.35 var(--font-primary, system-ui, sans-serif);
+  overflow: auto;
+}
+.cs-blend-dialog.theme-light {
+  background: var(--color-light-1, #faf8f4);
+  color: var(--color-dark-2, #24221f);
+}
+.cs-blend-dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+.cs-blend-dialog header,
+.cs-blend-dialog footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.cs-blend-dialog h2 {
+  margin: 0;
+  font: 600 17px / 1.25 var(--font-primary, system-ui, sans-serif);
+  overflow-wrap: anywhere;
+  border: 0;
+}
+.cs-blend-dialog .cs-blend-close {
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+}
+.cs-blend-dialog footer {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+.cs-blend-dialog footer button {
+  width: auto;
+  max-width: 100%;
+  min-height: 30px;
+  height: auto;
+  padding: 4px 8px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.cs-blend-dialog footer i {
+  margin-inline-end: 5px;
+}
+.cs-blend-dialog p {
+  margin: 6px 0;
+}
+.cs-blend-note {
+  font-size: 12px;
+}
+.cs-blend-previews {
+  display: grid;
+  grid-template-columns: minmax(0, 65px) repeat(2, minmax(0, 1fr));
+  gap: 4px 7px;
+  align-items: center;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.cs-blend-previews canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 3px;
+}
+.cs-blend-result {
+  margin-top: 8px;
+  border-block: 1px solid currentColor;
+  font-variant-numeric: tabular-nums;
+}
+
 /* -------------------------------------------- */
 /*  Quick palette                               */
 /* -------------------------------------------- */

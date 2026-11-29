@@ -50,6 +50,9 @@ declare namespace PIXI {
     updateUvs(): void;
     destroy(destroyBase?: boolean): void;
   }
+  class RenderTexture extends Texture {
+    static create(options: { width: number; height: number; resolution: number; multisample?: number }): RenderTexture;
+  }
   class Filter {
     constructor(vertexSrc?: string | null, fragmentSrc?: string | null, uniforms?: Record<string, unknown>);
     uniforms: Record<string, any>;
@@ -57,6 +60,7 @@ declare namespace PIXI {
     enabled: boolean;
     padding: number;
     apply(filterManager: any, input: any, output: any, clearMode: number, currentState?: any): void;
+    destroy?(): void;
   }
   class AlphaFilter extends Filter {
     constructor(alpha?: number);
@@ -75,6 +79,7 @@ declare namespace PIXI {
     parent: Container | null;
     worldTransform: Matrix;
     filters: Filter[] | null;
+    filterArea?: Rectangle;
     destroy(options?: unknown): void;
   }
   class Container extends DisplayObject {
@@ -260,6 +265,18 @@ interface FoundryGame {
   };
   settings: {
     register(module: string, key: string, config: FoundrySettingConfig): void;
+    registerMenu(
+      module: string,
+      key: string,
+      config: {
+        name: string;
+        label: string;
+        hint: string;
+        icon: string;
+        restricted: boolean;
+        type: new () => { render(options?: unknown): Promise<unknown> };
+      },
+    ): void;
     get(module: string, key: string): unknown;
     set(module: string, key: string, value: unknown): Promise<unknown>;
   };
@@ -353,7 +370,7 @@ declare const foundry: {
   };
   canvas: { layers: { InteractionLayer: InteractionLayerClass } };
   applications: {
-    api: { DialogV2: DialogV2Static };
+    api: { DialogV2: DialogV2Static; ApplicationV2?: new () => object };
     apps?: { FilePicker?: FilePickerStatic & { implementation?: FilePickerStatic } };
   };
 };

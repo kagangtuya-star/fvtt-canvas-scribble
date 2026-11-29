@@ -1,3 +1,4 @@
+import { MODULE_ID } from "../constants.ts";
 import type { LayerBlend } from "../core/layers.ts";
 import { NATIVE_GPU_BLENDS } from "../core/layers.ts";
 
@@ -148,8 +149,29 @@ export function pixiLayerBlendMode(blend: LayerBlend, isCanvasRenderer = false):
 
 /** True when the active PIXI renderer is WebGL (as opposed to PIXI's Canvas2D renderer). */
 export function isWebGLRenderer(): boolean {
-  const r = (globalThis as { canvas?: FoundryCanvas }).canvas?.app?.renderer;
-  return !!r?.gl;
+  return !!canvasRenderer()?.gl;
+}
+
+export const canvasRenderer = (): PIXI.Renderer | undefined =>
+  (globalThis as { canvas?: FoundryCanvas }).canvas?.app?.renderer;
+
+/** SettingsConfig instantiates and renders an ApplicationV2 for submenu entries. */
+export function registerClientMenu(
+  key: string,
+  labels: { name: string; label: string; hint: string; icon: string },
+  open: () => void,
+): void {
+  const ApplicationV2 = foundry.applications?.api?.ApplicationV2 ?? class {};
+  game.settings.registerMenu(MODULE_ID, key, {
+    ...labels,
+    restricted: false,
+    type: class extends ApplicationV2 {
+      async render() {
+        open();
+        return this;
+      }
+    },
+  });
 }
 
 /** Create a PIXI.AlphaFilter for isolated group/hot-layer opacity, or null if unavailable. */
@@ -165,16 +187,139 @@ export function createAlphaFilter(alpha: number, blendMode?: number | string): P
  * Probe whether WebGL backdrop-copy blending is supported on the running renderer.
  * Requires a live WebGL context with copyTexSubImage2D, PIXI.Filter, and readable framebuffer.
  */
-export function detectBackdropBlendSupport(): boolean {
+export function detectBackdropBlendSupport(renderer = canvasRenderer()): boolean {
   const pixi = (globalThis as { PIXI?: { Filter?: unknown } }).PIXI;
-  const r = (globalThis as { canvas?: FoundryCanvas }).canvas?.app?.renderer as
-    (PIXI.Renderer & { options?: { backgroundAlpha?: number; useContextAlpha?: boolean } }) | undefined;
+  const r = renderer as (PIXI.Renderer & { options?: { useContextAlpha?: boolean } }) | undefined;
   const gl = r?.gl;
   if (!pixi?.Filter || !gl || gl.isContextLost()) return false;
   if (typeof gl.copyTexSubImage2D !== "function") return false;
   // Main framebuffer cannot safely copyTex when context alpha is explicitly disabled on some drivers.
   if (r?.options?.useContextAlpha === false) return false;
   return true;
+}
+
+interface TexturePool {
+  createTexture(...args: number[]): PIXI.RenderTexture;
+  setScreenSize(size: { width: number; height: number }): void;
+}
+
+interface FilterSystem {
+  defaultFilterStack: unknown[];
+  texturePool: TexturePool;
+  quad: { destroy(): void };
+  quadUv: { destroy(): void };
+  destroy(): void;
+}
+
+interface OffscreenStage extends PIXI.Container {
+  enableTempParent(): PIXI.Container | null;
+  disableTempParent(parent: PIXI.Container | null): void;
+  updateTransform(): void;
+  render(renderer: PIXI.Renderer): void;
+}
+
+/** A PIXI 7 draw without renderer prerender/postrender hooks or the scene's filter pool. */
+export function isolateOffscreenDraw(renderer: PIXI.Renderer, stage: PIXI.Container, target: PIXI.RenderTexture) {
+  type Batch = object;
+  type Frame = PIXI.Rectangle & { clone(): PIXI.Rectangle; copyFrom(frame: PIXI.Rectangle): void };
+  const r = renderer as PIXI.Renderer & {
+    filter?: FilterSystem;
+    renderTexture?: {
+      current: PIXI.RenderTexture | null;
+      sourceFrame: Frame;
+      destinationFrame: Frame;
+      bind(target: PIXI.RenderTexture | null, source?: PIXI.Rectangle, destination?: PIXI.Rectangle): void;
+      clear(color: number[]): void;
+    };
+    projection?: { transform: PIXI.Matrix | null };
+    batch?: { currentRenderer: Batch; flush(): void; setObjectRenderer(batch: Batch): void };
+    plugins?: { batch?: { _flushId: number; onPrerender(): void } };
+    state?: {
+      stateId: number;
+      blendMode: number;
+      polygonOffset: number;
+      set(state: { data: number; blendMode: number; polygonOffset: number }): void;
+    };
+    shader?: { reset(): void };
+    geometry?: { reset(): void };
+  };
+  const pixi = globalThis as unknown as { PIXI?: { FilterSystem?: new (r: PIXI.Renderer) => FilterSystem } };
+  const Filter = pixi.PIXI?.FilterSystem;
+  const { renderTexture, projection, batch, state, gl } = r;
+  const sprites = r.plugins?.batch;
+  if (!Filter || !renderTexture || !projection || !batch || !sprites || !state || !r.filter || !gl) return null;
+
+  const tree = stage as OffscreenStage;
+  const filters = new Filter(r);
+  const pool = filters.texturePool;
+  pool.setScreenSize(target);
+  const textures = new Set<PIXI.RenderTexture>();
+  const createTexture = pool.createTexture;
+  pool.createTexture = function (...args) {
+    const texture = createTexture.apply(this, args);
+    textures.add(texture);
+    return texture;
+  };
+  return {
+    draw<T>(submit: (draw: () => void) => T): T {
+      const previousFilter = r.filter;
+      if (previousFilter?.defaultFilterStack.length !== 1 || gl.isContextLost())
+        throw new Error("Renderer busy or lost");
+      const current = renderTexture.current;
+      const src = renderTexture.sourceFrame.clone();
+      const dst = renderTexture.destinationFrame.clone();
+      const transform = projection.transform;
+      const objectRenderer = batch.currentRenderer;
+      const parent = tree.enableTempParent();
+      try {
+        tree.updateTransform();
+      } finally {
+        tree.disableTempParent(parent);
+      }
+      batch.flush();
+      const savedState = { data: state.stateId, blendMode: state.blendMode, polygonOffset: state.polygonOffset };
+      const flushId = sprites._flushId;
+      try {
+        r.filter = filters;
+        projection.transform = null;
+        // Reset only PIXI's sprite batch pool index, without emitting a scene prerender event.
+        sprites.onPrerender();
+        return submit(() => {
+          renderTexture.bind(target);
+          renderTexture.clear([0, 0, 0, 0]);
+          try {
+            tree.render(r);
+          } finally {
+            if (!gl.isContextLost()) batch.flush();
+          }
+        });
+      } finally {
+        r.filter = previousFilter;
+        projection.transform = transform;
+        sprites._flushId = flushId;
+        if (!gl.isContextLost()) {
+          renderTexture.bind(current, src, dst);
+          // Refresh the shader and VAO before restarting the previously active batch.
+          r.shader?.reset();
+          r.geometry?.reset();
+          batch.setObjectRenderer(objectRenderer);
+          state.set(savedState);
+        } else {
+          renderTexture.current = current;
+          renderTexture.sourceFrame.copyFrom(src);
+          renderTexture.destinationFrame.copyFrom(dst);
+        }
+      }
+    },
+    destroy() {
+      filters.destroy();
+      filters.quad.destroy();
+      filters.quadUv.destroy();
+      // Includes a texture still checked out if the filter threw during rendering.
+      for (const texture of textures) texture.destroy(true);
+      textures.clear();
+    },
+  };
 }
 
 /** The FilePicker API (`foundry.applications.apps.FilePicker` in v13/v14; the v12 global as a fallback). */

@@ -122,7 +122,7 @@ Copy or symlink `dist/` to `Data/modules/canvas-scribble`.
 
 - Targets Foundry VTT **v13** and **v14** (`minimum: 13`, `maximum: 14`).
 - So far the module has only been tested with Node unit tests, standalone Chromium fixtures, and a browser harness imitating Foundry's APIs, not on a live v13/v14 server. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for details and [CHANGELOG.md](CHANGELOG.md#known-issues) for known issues.
-- Vector marks (strokes, shapes, text, masks) are stored and sent as compact vector data (quantized delta-varint paths, ~4 chars/point), rendered via segmented compositing and a 512 px tiled cache with power-of-two zoom tiers; live and temporary strokes render as cached sprites. Plane-level WebGL scene backdrop blending for advanced layer blend modes is opt-in (*Experimental scene backdrop blend*, off by default until verified in real Foundry). Wet-media paint stores compressed checkpoints/bakes as files in the world folder.
+- Vector marks (strokes, shapes, text, masks) are stored and sent as compact vector data (quantized delta-varint paths, ~4 chars/point), rendered via segmented compositing and a 512 px tiled cache with power-of-two zoom tiers; live and temporary strokes render as cached sprites. Plane-level WebGL scene backdrop blending for advanced layer blend modes is opt-in (off by default; open **Advanced blend: test and preview** in module settings to compare effects, run the client GPU test and choose whether to enable it). Wet-media paint stores compressed checkpoints/bakes as files in the world folder.
 
 ## Development
 

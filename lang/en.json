@@ -62,6 +62,33 @@
       "Overlay": "Overlay",
       "Lighter": "Add (Glow)"
     },
+    "BlendTest": {
+      "CurrentOn": "On for this client",
+      "CurrentOff": "Off for this client",
+      "OffPreview": "Advanced blend off",
+      "OnPreview": "Advanced blend on",
+      "Example": "Fixed example. The effect depends on the map and layer settings.",
+      "ReferencePreview": "Reference preview shown where the WebGL filter is unavailable.",
+      "Experimental": "Experimental in Foundry. This test does not verify compatibility with every scene.",
+      "Workload": "{mode} · 1 blend segment · {width} × {height} physical pixels",
+      "WorkloadNoSize": "{mode} · 1 blend segment · physical size unavailable",
+      "Running": "Testing GPU render time…",
+      "Complete": "Test complete. Blend render time at this fixed workload: {off} ms off, {on} ms on, +{extra} ms (+{percent}%).",
+      "Unstable": "The measurements were unstable. The test will try again shortly.",
+      "BelowPrecision": "The difference is below measurement precision.",
+      "Failed": "The test failed to verify the WebGL blend. No estimate is available.",
+      "Cancelled": "Test stopped.",
+      "NoRenderer": "The test needs a ready scene and a compatible WebGL renderer.",
+      "NoTimer": "GPU timing is unavailable. This environment cannot measure the cost reliably.",
+      "SizeLimit": "The physical canvas size is outside the test’s resource limits.",
+      "Timeout": "GPU timing did not finish in time. No estimate is available.",
+      "Retest": "Run again",
+      "Enable": "Enable advanced blend",
+      "Disable": "Turn off advanced blend",
+      "KeepOff": "Keep off",
+      "Close": "Close without changes",
+      "SaveFailed": "Could not save the setting. Try again."
+    },
     "LayerBlend": {
       "Pass": "Pass through",
       "Normal": "Normal",
@@ -504,8 +531,9 @@
         "Hint": "Who may create, reorder, rename, mask or change properties of map layers and groups."
       },
       "AdvancedBlend": {
-        "Name": "Experimental scene backdrop blend (WebGL)",
-        "Hint": "Enable WebGL framebuffer-copy blending for plane-level advanced blend modes (overlay, soft light, HSL, etc.). Unverified in real Foundry; off by default."
+        "Name": "Advanced blend: test and preview",
+        "Label": "Test and preview",
+        "Hint": "Compare blend modes, measure the GPU cost, and choose whether to enable experimental advanced blend on this client."
       },
       "MediaBudget": {
         "Name": "Paint storage per scene (MB)",

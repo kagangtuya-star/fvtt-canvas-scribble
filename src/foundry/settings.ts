@@ -8,6 +8,7 @@ import { PAPER_IDS } from "../media/brushes.ts";
 import type { PaperId } from "../media/brushes.ts";
 import { normalizePrefs } from "../state/prefs.ts";
 import type { Prefs } from "../state/prefs.ts";
+import { registerClientMenu } from "./compat.ts";
 
 /**
  * Module settings.
@@ -36,6 +37,7 @@ export const SETTING = {
   confirmOwnClear: "confirmOwnClear",
   showNames: "showNames",
   advancedBlend: "advancedBlend",
+  advancedBlendGuideSeen: "advancedBlendGuideSeen",
   debug: "debug",
   prefs: "prefs",
   guides: "guides",
@@ -65,7 +67,7 @@ const changed = () => {
   for (const fn of listeners) fn();
 };
 
-export function registerSettings(): void {
+export function registerSettings(openBlendGuide: () => void): void {
   const reg = (key: string, config: FoundrySettingConfig) => game.settings.register(MODULE_ID, key, config);
   const role = (key: string, label: string, def: number) =>
     reg(key, {
@@ -205,14 +207,23 @@ export function registerSettings(): void {
     requiresReload: true,
   });
   reg(SETTING.advancedBlend, {
-    name: k("Settings.AdvancedBlend.Name"),
-    hint: k("Settings.AdvancedBlend.Hint"),
     scope: "client",
-    config: true,
+    config: false,
     type: Boolean,
     default: false,
     onChange: changed,
   });
+  reg(SETTING.advancedBlendGuideSeen, { scope: "client", config: false, type: Boolean, default: false });
+  registerClientMenu(
+    "advancedBlendTest",
+    {
+      name: k("Settings.AdvancedBlend.Name"),
+      label: k("Settings.AdvancedBlend.Label"),
+      hint: k("Settings.AdvancedBlend.Hint"),
+      icon: "fa-solid fa-gauge-high",
+    },
+    openBlendGuide,
+  );
   reg(SETTING.debug, {
     name: k("Settings.Debug.Name"),
     hint: k("Settings.Debug.Hint"),
@@ -289,6 +300,11 @@ export const paletteSetting = (): PaletteSetting => (get(SETTING.palette) as Pal
 export const confirmOwnClear = (): boolean => get(SETTING.confirmOwnClear) === true;
 export const showNames = (): boolean => get(SETTING.showNames) !== false;
 export const advancedBlend = (): boolean => get(SETTING.advancedBlend) === true;
+export const blendGuideSeen = (): boolean => get(SETTING.advancedBlendGuideSeen) === true;
+export const markBlendGuideSeen = (): Promise<unknown> =>
+  game.settings.set(MODULE_ID, SETTING.advancedBlendGuideSeen, true);
+export const setAdvancedBlend = (enabled: boolean): Promise<unknown> =>
+  game.settings.set(MODULE_ID, SETTING.advancedBlend, enabled);
 export const debugEnabled = (): boolean => get(SETTING.debug) === true;
 
 export function loadPrefs(): Prefs {

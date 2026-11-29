@@ -62,6 +62,33 @@
       "Overlay": "叠加",
       "Lighter": "线性减淡（发光）"
     },
+    "BlendTest": {
+      "CurrentOn": "当前客户端：已开启",
+      "CurrentOff": "当前客户端：已关闭",
+      "OffPreview": "关闭高级混合",
+      "OnPreview": "开启高级混合",
+      "Example": "这是固定示例。实际效果取决于地图和图层设置。",
+      "ReferencePreview": "WebGL 滤镜不可用时，显示参考合成预览。",
+      "Experimental": "此功能在 Foundry 中仍属实验性；测试通过不代表所有场景均兼容。",
+      "Workload": "{mode} · 1 个混合渲染段 · {width} × {height} 物理像素",
+      "WorkloadNoSize": "{mode} · 1 个混合渲染段 · 无法获取物理尺寸",
+      "Running": "正在测量 GPU 渲染耗时…",
+      "Complete": "测试完成。固定工作量下的混合渲染耗时：关闭 {off} ms，开启 {on} ms，增加 {extra} ms（+{percent}%）。",
+      "Unstable": "测量结果不稳定，稍后自动重测。",
+      "BelowPrecision": "差异低于测量精度。",
+      "Failed": "测试未能验证 WebGL 混合，无法给出估计。",
+      "Cancelled": "测试已停止。",
+      "NoRenderer": "测试需要已就绪的场景和兼容的 WebGL 渲染器。",
+      "NoTimer": "GPU 计时不可用，当前环境无法可靠测量。",
+      "SizeLimit": "当前画布的物理尺寸超出测试资源上限。",
+      "Timeout": "GPU 计时超时，无法给出估计。",
+      "Retest": "重新测试",
+      "Enable": "开启高级混合",
+      "Disable": "关闭高级混合",
+      "KeepOff": "保持关闭",
+      "Close": "关闭窗口，不更改设置",
+      "SaveFailed": "无法保存设置，请重试。"
+    },
     "LayerBlend": {
       "Pass": "穿透",
       "Normal": "正常",
@@ -504,8 +531,9 @@
         "Hint": "允许创建、排序、改名、添加蒙版或修改地图图层与图层组属性的角色。"
       },
       "AdvancedBlend": {
-        "Name": "实验性场景背景混合（WebGL）",
-        "Hint": "为平面级高级混合模式（叠加、柔光、HSL 等）启用 WebGL 帧缓冲拷贝混合。尚未在真实 Foundry 中验证，默认关闭。"
+        "Name": "高级混合：测试与预览",
+        "Label": "测试与预览",
+        "Hint": "对比混合模式，测量 GPU 开销，并选择是否在当前客户端开启实验性高级混合。"
       },
       "MediaBudget": {
         "Name": "每个场景的颜料存储（MB）",
