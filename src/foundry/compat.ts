@@ -13,9 +13,15 @@ export function generation(): number {
  * v14 deprecates the `-=` key prefix in favour of the `_del` operator.
  */
 export function deletion(path: string, key: string): Record<string, unknown> {
+  const [field, value] = deletionField(key);
+  return { [`${path}.${field}`]: value };
+}
+
+/** A deletion entry suitable for an inner object in a document update. */
+export function deletionField(key: string): [string, unknown] {
   const del = (globalThis as { _del?: unknown })._del;
-  if (del !== undefined && generation() >= 14) return { [`${path}.${key}`]: del };
-  return { [`${path}.-=${key}`]: null };
+  if (del !== undefined && generation() >= 14) return [key, del];
+  return [`-=${key}`, null];
 }
 
 /** Id of the scene level being viewed (v14 scene levels), or `undefined`. */

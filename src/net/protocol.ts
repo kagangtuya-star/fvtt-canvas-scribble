@@ -1,3 +1,4 @@
+import type { WireLayer } from "../core/layers.ts";
 import type { WireItem } from "../core/types.ts";
 import type { WireStroke } from "../media/ops.ts";
 
@@ -47,7 +48,9 @@ export type ClearScope =
   /** Every permanent item of the scene. */
   | "permanent"
   /** The scene's wet-media paint. */
-  | "media";
+  | "media"
+  /** Every item (and mask stroke) on one map layer. */
+  | "layer";
 
 export const CLEAR_SCOPES: readonly ClearScope[] = [
   "mine",
@@ -57,7 +60,10 @@ export const CLEAR_SCOPES: readonly ClearScope[] = [
   "minePermanent",
   "permanent",
   "media",
+  "layer",
 ];
+
+export type LayerDeleteItems = "delete" | `move:${string}`;
 
 export type NackReason = "permission" | "budget" | "count" | "invalid";
 
@@ -74,7 +80,9 @@ export type Message =
   | { v: number; t: "d"; scene: string; ids: string[] }
   | { v: number; t: "u"; scene: string; item: WireItem }
   | { v: number; t: "U"; scene: string; items: WireItem[] }
-  | { v: number; t: "c"; scene: string; scope: ClearScope }
+  | { v: number; t: "c"; scene: string; scope: ClearScope; lid?: string }
+  | { v: number; t: "L"; scene: string; layers: WireLayer[] }
+  | { v: number; t: "Ld"; scene: string; ids: string[]; items: LayerDeleteItems }
   | { v: number; t: "q"; scene: string }
   | { v: number; t: "r"; scene: string; to: string; items: WireItem[] }
   | { v: number; t: "n"; scene: string; to: string; id: string; reason: NackReason }
@@ -97,6 +105,8 @@ export const MAX_MESSAGE_CHARS = 256 * 1024;
 export const MAX_BATCH = 200;
 /** Items in one `U` batch update. */
 export const MAX_UPDATE_BATCH = 50;
+/** Layer nodes in one `L` or `Ld` batch. */
+export const MAX_LAYER_BATCH = 50;
 /** The largest symmetry preset produces twelve live items per gesture. */
 export const MAX_LIVE_BATCH = 12;
 /** Strokes in one `mr` reply. */
@@ -159,8 +169,31 @@ export function parseMessage(raw: unknown): Message | null {
       return Array.isArray(raw.ids) && raw.ids.length <= MAX_BATCH && raw.ids.every(isId)
         ? (raw as unknown as Message)
         : null;
-    case "c":
-      return CLEAR_SCOPES.includes(raw.scope as ClearScope) ? (raw as unknown as Message) : null;
+    case "c": {
+      if (!CLEAR_SCOPES.includes(raw.scope as ClearScope)) return null;
+      if (raw.scope === "layer") {
+        if (!isId(raw.lid)) return null;
+        return { v: PROTOCOL_VERSION, t: "c", scene, scope: "layer", lid: raw.lid };
+      }
+      return { v: PROTOCOL_VERSION, t: "c", scene, scope: raw.scope as ClearScope };
+    }
+    case "L":
+      return Array.isArray(raw.layers) &&
+        raw.layers.length > 0 &&
+        raw.layers.length <= MAX_LAYER_BATCH &&
+        raw.layers.every(isObj)
+        ? { v: PROTOCOL_VERSION, t: "L", scene, layers: raw.layers as unknown as WireLayer[] }
+        : null;
+    case "Ld": {
+      if (!Array.isArray(raw.ids) || raw.ids.length === 0 || raw.ids.length > MAX_LAYER_BATCH || !raw.ids.every(isId))
+        return null;
+      const items = raw.items;
+      const validItems =
+        items === "delete" || (typeof items === "string" && items.startsWith("move:") && isId(items.slice(5)));
+      return validItems
+        ? { v: PROTOCOL_VERSION, t: "Ld", scene, ids: raw.ids as string[], items: items as LayerDeleteItems }
+        : null;
+    }
     case "q":
       return raw as unknown as Message;
     case "r":
@@ -233,6 +266,10 @@ export function messageCost(msg: Message): [number, number, number] {
     case "U":
       return [1, msg.items.reduce((n, i) => n + points(i), 0), Math.ceil(msg.items.length / 10)];
     case "d":
+      return [1, 0, Math.ceil(msg.ids.length / 10)];
+    case "L":
+      return [1, 0, Math.ceil(msg.layers.length / 10)];
+    case "Ld":
       return [1, 0, Math.ceil(msg.ids.length / 10)];
     case "ms":
     case "me":

@@ -31,6 +31,12 @@ export const LIMITS = {
   maxHistory: 100,
   /** Permanent items per scene. */
   maxPersistentItems: 3000,
+  /** Layer/group nodes per scene (excluding unedited virtual base layers). */
+  maxLayers: 128,
+  /** Maximum nesting depth of layer groups. */
+  maxLayerDepth: 4,
+  /** Maximum characters of a layer or group name. */
+  maxLayerName: 64,
   /** Inbound rate limits per sender (token buckets: rate per second, burst). */
   rate: {
     messages: { rate: 60, burst: 180 },

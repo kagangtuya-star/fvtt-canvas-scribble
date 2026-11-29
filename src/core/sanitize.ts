@@ -134,6 +134,8 @@ function sanitizeStyle(raw: unknown): ItemStyle {
   }
   const brush = sanitizeBrushOverride(s.brush);
   if (brush) out.brush = brush;
+  if (s.atop === true) out.atop = true;
+  if (s.mop === "hide" || s.mop === "reveal") out.mop = s.mop;
   return out;
 }
 
@@ -269,6 +271,13 @@ export function sanitizeItem(raw: unknown, ctx: SanitizeContext): ScribbleItem |
     item.anchor = [ax, ay];
   }
   if (typeof r.level === "string" && /^[A-Za-z0-9]{1,32}$/.test(r.level)) item.level = r.level;
+  if (mode === "map" && typeof r.lid === "string" && ID.test(r.lid)) item.lid = r.lid;
+  if (mode === "map" && r.role === "mask" && item.lid && kind !== "laser") {
+    item.role = "mask";
+    if (!item.style.mop) item.style.mop = "reveal";
+  } else if (item.style.mop) {
+    delete item.style.mop;
+  }
   const masks = sanitizeMasks(r.erase, mode, ctx);
   if (masks) item.erase = masks;
   return item;

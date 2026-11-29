@@ -1,4 +1,5 @@
 import { LIMITS } from "../constants.ts";
+import type { LayerNode } from "./layers.ts";
 import type { ScribbleItem } from "./types.ts";
 
 /**
@@ -13,7 +14,9 @@ import type { ScribbleItem } from "./types.ts";
 export type Command =
   | { type: "create"; items: ScribbleItem[] }
   | { type: "delete"; items: ScribbleItem[] }
-  | { type: "update"; before: ScribbleItem[]; after: ScribbleItem[] };
+  | { type: "update"; before: ScribbleItem[]; after: ScribbleItem[] }
+  | { type: "layers"; before: LayerNode[]; after: LayerNode[]; scene?: string }
+  | { type: "compound"; cmds: Command[] };
 
 export interface HistoryExecutor {
   /** Re-create items exactly as recorded (ids, authors, timing). */
@@ -22,6 +25,26 @@ export interface HistoryExecutor {
   replace(items: ScribbleItem[]): void;
   /** Can this item still be shown (not expired, same scene)? */
   usable(item: ScribbleItem): boolean;
+  /** Upsert layer nodes (undo/redo of layer changes). */
+  restoreLayers?(nodes: LayerNode[]): void;
+  /** Remove layer nodes by id (undo of layer create / redo of layer delete). */
+  removeLayers?(ids: string[]): void;
+  /** Can layer changes for this scene still be applied? */
+  layersUsable?(scene?: string): boolean;
+}
+
+function isEmptyCommand(cmd: Command): boolean {
+  switch (cmd.type) {
+    case "create":
+    case "delete":
+      return cmd.items.length === 0;
+    case "update":
+      return cmd.before.length === 0 && cmd.after.length === 0;
+    case "layers":
+      return cmd.before.length === 0 && cmd.after.length === 0;
+    case "compound":
+      return cmd.cmds.length === 0 || cmd.cmds.every(isEmptyCommand);
+  }
 }
 
 export class History {
@@ -34,7 +57,7 @@ export class History {
   }
 
   record(cmd: Command): void {
-    if (cmd.type !== "update" && cmd.items.length === 0) return;
+    if (isEmptyCommand(cmd)) return;
     this.#undo.push(cmd);
     if (this.#undo.length > this.#limit) this.#undo.shift();
     this.#redo.length = 0;
@@ -80,8 +103,20 @@ export class History {
 
   /** Drop commands whose items are all unusable (expired). */
   prune(exec: HistoryExecutor): void {
-    const live = (c: Command) =>
-      (c.type === "update" ? c.after : c.items).some((i) => exec.usable(i)) || c.type === "delete";
+    const live = (c: Command): boolean => {
+      switch (c.type) {
+        case "create":
+          return c.items.some((i) => exec.usable(i));
+        case "delete":
+          return true;
+        case "update":
+          return c.after.some((i) => exec.usable(i));
+        case "layers":
+          return exec.layersUsable ? exec.layersUsable(c.scene) : true;
+        case "compound":
+          return c.cmds.some(live);
+      }
+    };
     for (const stack of [this.#undo, this.#redo]) {
       for (let i = stack.length - 1; i >= 0; i--) if (!live(stack[i]!)) stack.splice(i, 1);
     }
@@ -109,6 +144,30 @@ export class History {
         if (!items.length) return false;
         exec.replace(items);
         return true;
+      }
+      case "layers": {
+        if (exec.layersUsable && !exec.layersUsable(cmd.scene)) return false;
+        const target = inverse ? cmd.before : cmd.after;
+        const prev = inverse ? cmd.after : cmd.before;
+        const targetIds = new Set(target.map((n) => n.id));
+        const toRemove = prev.filter((n) => !targetIds.has(n.id)).map((n) => n.id);
+        if (!target.length && !toRemove.length) return false;
+        if (target.length) exec.restoreLayers?.(target);
+        if (toRemove.length) exec.removeLayers?.(toRemove);
+        return true;
+      }
+      case "compound": {
+        let applied = false;
+        if (inverse) {
+          for (let i = cmd.cmds.length - 1; i >= 0; i--) {
+            if (this.#apply(cmd.cmds[i]!, exec, true)) applied = true;
+          }
+        } else {
+          for (let i = 0; i < cmd.cmds.length; i++) {
+            if (this.#apply(cmd.cmds[i]!, exec, false)) applied = true;
+          }
+        }
+        return applied;
       }
     }
   }

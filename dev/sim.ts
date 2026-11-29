@@ -67,7 +67,7 @@ class SimHooks {
 /*  Utilities                                   */
 /* -------------------------------------------- */
 
-function setPath(obj: any, path: string, value: any) {
+function setPath(obj: any, path: string, value: any, recursive = false) {
   const parts = path.split(".");
   let o = obj;
   for (let i = 0; i < parts.length - 1; i++) {
@@ -81,12 +81,15 @@ function setPath(obj: any, path: string, value: any) {
     if (G.game?.release?.generation >= 14) console.warn("[sim] deprecated `-=` deletion key under v14:", path);
     delete o[last.slice(2)];
   } else if (value?.__simDeletion === true) delete o[last];
-  else o[last] = value;
+  else if (recursive && value && typeof value === "object" && !Array.isArray(value)) {
+    if (!o[last] || typeof o[last] !== "object" || Array.isArray(o[last])) o[last] = {};
+    for (const [key, field] of Object.entries(value)) setPath(o[last], key, field, true);
+  } else o[last] = value;
 }
 
 /** Apply a Foundry-style dotted update (supports `-=key` deletion). */
 export function applyUpdate(target: any, data: Record<string, any>) {
-  for (const [k, v] of Object.entries(data)) setPath(target, k, structuredClone(v));
+  for (const [k, v] of Object.entries(data)) setPath(target, k, structuredClone(v), true);
 }
 
 function expand(data: Record<string, any>) {

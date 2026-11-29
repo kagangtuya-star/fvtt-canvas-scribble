@@ -164,6 +164,10 @@ export interface ItemStyle {
   fillPattern?: FillPattern;
   /** Per-item overrides of brush/shape rendering parameters. */
   brush?: BrushOverride;
+  /** Drawn while layer Alpha Lock was enabled (composited within existing layer alpha). */
+  atop?: boolean;
+  /** Mask stroke operation (only meaningful when `item.role === "mask"`). */
+  mop?: "hide" | "reveal";
 }
 
 /** A partial-eraser stroke attached to the item it erases from. */
@@ -223,8 +227,12 @@ export interface ScribbleItem {
   expiresAt: number | null;
   /** Length of the fade-out (ms); the item is gone at `expiresAt + fadeDuration`. */
   fadeDuration: number;
-  /** Map layer; screen items always use "top". */
+  /** Map layer (plane); screen items always use "top". */
   layer: MapLayer;
+  /** Layer node id; absent = virtual base layer of `layer`'s plane. */
+  lid?: string;
+  /** When `"mask"`, this item paints onto the layer mask of `lid`. */
+  role?: "mask";
   /** Screen anchor (-1 = left/top, 0 = centre, 1 = right/bottom). */
   anchor?: [number, number];
   /** Scene level (Foundry v14 scene levels); absent = every level. */
